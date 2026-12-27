@@ -1,6 +1,6 @@
 {
     "name": "ai-account-switch",
-    "version": "1.14.2",
+    "version": "1.15.0",
     "description": "Project-level account switching for Codex, Claude Code, Gemini, Qwen, OpenCode, Kimi and other AI coding agents",
     "files": [
         "bin/",
