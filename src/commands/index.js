@@ -1,101 +1,19 @@
-/**
- * Commands Module - Unified exports
- *
- * This module aggregates and exports all command functions from different
- * modules for easy import in the main application.
- */
-
-const {
-  addAccount,
-  listAccounts,
-  useAccount,
-  showInfo,
-  removeAccount,
-  showCurrent,
-  exportAccount
-} = require('./account');
-
-const {
-  listModelGroups,
-  addModelGroup,
-  useModelGroup,
-  removeModelGroup,
-  showModelGroup,
-  refreshModelGroups
-} = require('./model');
-
-const {
-  showPaths,
-  doctor,
-  startUI
-} = require('./utility');
-
-const {
-  addMcpServer,
-  listMcpServers,
-  showMcpServer,
-  updateMcpServer,
-  removeMcpServer,
-  enableMcpServer,
-  disableMcpServer,
-  showEnabledMcpServers,
-  syncMcpConfig,
-  testMcpServer
-} = require('./mcp');
-
-const {
-  listEnv,
-  addEnv,
-  setEnv,
-  removeEnv,
-  unsetEnv,
-  showEnv,
-  clearEnv,
-  editEnv
-} = require('./env');
-
-module.exports = {
-  // Account management commands
-  addAccount,
-  listAccounts,
-  useAccount,
-  showInfo,
-  removeAccount,
-  showCurrent,
-  exportAccount,
-
-  // Model group management commands
-  listModelGroups,
-  addModelGroup,
-  useModelGroup,
-  removeModelGroup,
-  showModelGroup,
-  refreshModelGroups,
-
-  // Utility commands
-  showPaths,
-  doctor,
-  startUI,
-
-  // MCP management commands
-  addMcpServer,
-  listMcpServers,
-  showMcpServer,
-  updateMcpServer,
-  removeMcpServer,
-  enableMcpServer,
-  disableMcpServer,
-  showEnabledMcpServers,
-  syncMcpConfig,
-  testMcpServer,
-
-  // Environment variable management commands
-  listEnv,
-  addEnv,
-  setEnv,
-  removeEnv,
-  unsetEnv,
-  showEnv,
-  clearEnv,
-  editEnv
+// Defer config I/O and interactive dependencies until a command actually runs.
+// Help, version, shell pipes and unrelated commands must work independently.
+const groups = {
+  account: ['addAccount', 'listAccounts', 'useAccount', 'showInfo', 'showStatus',
+    'removeAccount', 'showCurrent', 'exportAccount'],
+  model: ['listModelGroups', 'addModelGroup', 'useModelGroup', 'removeModelGroup',
+    'showModelGroup', 'refreshModelGroups'],
+  utility: ['showPaths', 'doctor', 'startUI'],
+  mcp: ['addMcpServer', 'listMcpServers', 'showMcpServer', 'updateMcpServer',
+    'removeMcpServer', 'enableMcpServer', 'disableMcpServer', 'showEnabledMcpServers',
+    'syncMcpConfig', 'testMcpServer'],
+  env: ['listEnv', 'addEnv', 'setEnv', 'removeEnv', 'unsetEnv', 'showEnv', 'clearEnv', 'editEnv']
 };
+
+for (const [group, commands] of Object.entries(groups)) {
+  for (const name of commands) {
+    exports[name] = (...args) => require('./' + group)[name](...args);
+  }
+}

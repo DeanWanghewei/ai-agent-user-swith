@@ -7,11 +7,12 @@
  * endpoint missing, unexpected response shape) falls back to the preset's
  * static discovery.fallback values — discovery must never block usage.
  */
+const { validateBaseUrl } = require('./config/validate');
 const DEFAULT_FETCH_TIMEOUT_MS = 8000;
 
 /** Extract the numeric segments of a model id, e.g. "glm-5.2" -> [5,2]. */
 function versionTuple(name) {
-  return String(name).match(/\d+/g).map(Number);
+  return (String(name).match(/\d+/g) || []).map(Number);
 }
 
 /** Compare two version tuples element-wise; longer tuple with equal prefix wins. */
@@ -32,9 +33,9 @@ function compareVersionTuples(a, b) {
  */
 function pickModel(models, rule) {
   if (!Array.isArray(models) || models.length === 0 || !rule || !rule.match) return null;
-  const re = new RegExp(rule.match, rule.flags || '');
+  const re = new RegExp(rule.match, (rule.flags || '').replace(/[gy]/g, ''));
   const excludes = (rule.exclude || []).map((x) => String(x).toLowerCase());
-  const candidates = models.filter(
+  const candidates = [...new Set(models)].filter(
     (m) => typeof m === 'string' && re.test(m) && !excludes.some((x) => m.toLowerCase().includes(x))
   );
   if (candidates.length === 0) return null;
@@ -52,12 +53,20 @@ async function fetchAvailableModels(discovery, apiKey, options = {}) {
   if (!discovery || !discovery.modelsUrl || !apiKey) {
     throw new Error('discovery not configured');
   }
+  // Registry metadata may change independently of a saved account. A
+  // different endpoint path is valid (Kimi), a different origin is not.
+  const apiUrl = options.apiUrl;
+  if (typeof discovery.modelsUrl !== 'string' || validateBaseUrl(discovery.modelsUrl) !== true ||
+      (apiUrl !== undefined && (typeof apiUrl !== 'string' || !apiUrl || validateBaseUrl(apiUrl) !== true ||
+        new URL(apiUrl).origin !== new URL(discovery.modelsUrl).origin))) {
+    throw new Error('invalid discovery endpoint');
+  }
   const fetchImpl = options.fetchImpl || (typeof fetch === 'function' ? fetch : null);
   if (!fetchImpl) throw new Error('fetch unavailable');
   const timeoutMs = options.timeoutMs || DEFAULT_FETCH_TIMEOUT_MS;
 
   const headers = { accept: 'application/json' };
-  if (discovery.auth === 'x-api-key') {
+  if (options.authMode === 'apiKey' || (!options.authMode && discovery.auth === 'x-api-key')) {
     headers['x-api-key'] = apiKey;
     headers['anthropic-version'] = '2023-06-01';
   } else {
@@ -70,10 +79,14 @@ async function fetchAvailableModels(discovery, apiKey, options = {}) {
   try {
     const res = await fetchImpl(discovery.modelsUrl, {
       headers,
+      redirect: 'error',
       signal: controller ? controller.signal : undefined,
     });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (!res.ok || res.redirected) throw new Error('model request failed');
     json = JSON.parse(await res.text());
+  } catch {
+    // Fetch and JSON errors can include request headers or echoed credentials.
+    throw new Error('model request failed');
   } finally {
     if (timer) clearTimeout(timer);
   }
@@ -99,9 +112,14 @@ async function resolvePresetModels(preset, apiKey, options = {}) {
 
   if (!discovery || !discovery.modelsUrl) return useFallback('no-discovery');
   if (!apiKey) return useFallback('no-api-key');
+  // A gateway can host multiple tenants on the same domain. Only use the
+  // preset's discovery URL if the user accepted that preset's exact base.
+  if (options.apiUrl !== undefined && options.apiUrl !== preset.apiUrl) {
+    return useFallback('custom-endpoint');
+  }
 
   try {
-    const models = await fetchAvailableModels(discovery, apiKey, options);
+    const models = await fetchAvailableModels(discovery, apiKey, { ...options, apiUrl: preset.apiUrl });
     const pick = discovery.pick || {};
     const values = {};
     let resolvedAny = false;
@@ -129,8 +147,8 @@ async function resolvePresetModels(preset, apiKey, options = {}) {
       }
     });
     return { values, source: 'live', modelCount: models.length };
-  } catch (err) {
-    return useFallback(err && err.message ? String(err.message) : 'fetch-failed');
+  } catch {
+    return useFallback('fetch-failed');
   }
 }
 

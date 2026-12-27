@@ -1,112 +1,76 @@
 /**
- * CCR Configuration Generator
- * Generates ~/.claude-code-router/config.json and Claude config for CCR
+ * Configure the upstream provider in CCR and direct Claude Code to its local port.
  */
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const BaseGenerator = require('./base-generator');
 const ClaudeGenerator = require('./claude-generator');
-const { CONFIG_FILES } = require('../constants');
+const { CONFIG_FILES, DEFAULT_CCR_PORT } = require('../constants');
+const { readConfig, saveConfig } = require('../config/storage');
 
-class CCRGenerator extends BaseGenerator {
+class CCRGenerator extends ClaudeGenerator {
   constructor(projectRoot) {
     super(projectRoot);
     this.ccrConfigDir = path.join(os.homedir(), CONFIG_FILES.CCR_DIR);
     this.ccrConfigFile = path.join(this.ccrConfigDir, CONFIG_FILES.CCR_CONFIG);
-    this.claudeGenerator = new ClaudeGenerator(projectRoot);
   }
 
-  /**
-   * Generate CCR configuration in ~/.claude-code-router/config.json
-   */
+  readRouterConfig() {
+    return fs.existsSync(this.ccrConfigFile) ? readConfig(this.ccrConfigFile) : {};
+  }
+
   generateCCRConfig(account) {
-    // Read existing config
-    let config = {};
-    if (fs.existsSync(this.ccrConfigFile)) {
-      const data = fs.readFileSync(this.ccrConfigFile, 'utf8');
-      config = JSON.parse(data);
-    }
-
     if (!account.ccrConfig) return;
-
+    const config = this.readRouterConfig();
     const { providerName, models, defaultModel, backgroundModel, thinkModel } = account.ccrConfig;
 
-    // Check if provider exists
-    const providerIndex = config.Providers?.findIndex(p => p.name === providerName);
-
-    const provider = {
-      api_base_url: account.apiUrl || '',
-      api_key: account.apiKey,
-      models: models,
-      name: providerName
-    };
-
-    if (providerIndex >= 0) {
-      config.Providers[providerIndex] = provider;
-    } else {
-      if (!config.Providers) config.Providers = [];
-      config.Providers.push(provider);
+    config.Providers ??= [];
+    config.Router ??= {};
+    if (!Array.isArray(config.Providers) || typeof config.Router !== 'object' || Array.isArray(config.Router)) {
+      throw new Error(`Invalid router configuration / 路由配置无效，未覆盖，请检查 ${this.ccrConfigFile}`);
     }
 
-    // Update Router configuration
-    if (!config.Router) config.Router = {};
+    const provider = config.Providers.find(p => p.name === providerName);
+    const updated = {
+      api_base_url: account.apiUrl || '',
+      api_key: account.apiKey,
+      models,
+      name: providerName
+    };
+    if (provider) Object.assign(provider, updated);
+    else config.Providers.push(updated);
+
     config.Router.default = `${providerName},${defaultModel}`;
     config.Router.background = `${providerName},${backgroundModel}`;
     config.Router.think = `${providerName},${thinkModel}`;
 
-    fs.writeFileSync(this.ccrConfigFile, JSON.stringify(config, null, 2), 'utf8');
+    this.ensureDir(this.ccrConfigDir);
+    saveConfig(this.ccrConfigFile, config);
+    return true;
   }
 
-  /**
-   * Generate Claude configuration for CCR type accounts
-   */
-  generateClaudeConfigForCCR(account) {
-    const port = this.getCcrPort();
-
-    // Create .claude directory if it doesn't exist
-    const claudeDir = path.join(this.projectRoot, CONFIG_FILES.CLAUDE_DIR);
-    const claudeConfigFile = path.join(claudeDir, CONFIG_FILES.CLAUDE_LOCAL_CONFIG);
-    this.ensureDir(claudeDir);
-
-    // Read existing config if it exists
-    const existingConfig = this.readJsonFile(claudeConfigFile, {});
-
-    const claudeConfig = {
-      ...existingConfig,
-      env: {
-        ...(existingConfig.env || {}),
-        ANTHROPIC_AUTH_TOKEN: account.apiKey,
-        ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}`
-      }
-    };
-
-    // Add custom environment variables if specified
-    if (account.customEnv && typeof account.customEnv === 'object') {
-      Object.keys(account.customEnv).forEach(key => {
-        claudeConfig.env[key] = account.customEnv[key];
-      });
+  getLaunchEnv(account) {
+    const port = Number(this.readRouterConfig().PORT ?? DEFAULT_CCR_PORT);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error(`Invalid CCR port / 路由端口无效，请检查 ${this.ccrConfigFile}`);
     }
-
-    // Preserve existing permissions if any
-    if (!claudeConfig.permissions) {
-      claudeConfig.permissions = existingConfig.permissions || {
-        allow: [],
-        deny: [],
-        ask: []
-      };
-    }
-
-    // Write Claude configuration
-    this.writeJsonFile(claudeConfigFile, claudeConfig);
+    return super.getLaunchEnv({
+      ...account,
+      authMode: 'token',
+      apiUrl: `http://127.0.0.1:${port}`
+    });
   }
 
-  /**
-   * Generate both CCR and Claude configurations
-   */
+  generateClaudeConfigForCCR(account, options = {}) {
+    super.generate(account, options);
+    return true;
+  }
+
   generate(account, options = {}) {
+    // Validate the local settings before changing the shared router file.
+    const claudeConfig = this.buildClaudeConfig(account, options);
     this.generateCCRConfig(account);
-    this.generateClaudeConfigForCCR(account);
+    this.saveClaudeConfig(claudeConfig);
   }
 }
 

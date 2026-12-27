@@ -2,7 +2,9 @@ const http = require('http');
 const path = require('path');
 const fs = require('fs');
 const ConfigManager = require('./config');
-const { WIRE_API_MODES, DEFAULT_WIRE_API } = require('./config');
+const { validateAccount, validateBaseUrl } = require('./config/validate');
+const settings = require('./config/claude-settings');
+const { agentFor } = require('./agents');
 
 class UIServer {
   constructor(port = null) {
@@ -21,28 +23,29 @@ class UIServer {
     return Math.floor(Math.random() * (MAX_PORT - MIN_PORT + 1)) + MIN_PORT;
   }
 
-  start() {
+  start({ open = true } = {}) {
     const server = http.createServer((req, res) => {
       this.handleRequest(req, res);
     });
 
-    server.listen(this.port, () => {
-      console.log(`\n🚀 AIS Web UI started at: http://localhost:${this.port}`);
+    server.listen(this.port, '127.0.0.1', () => {
+      console.log(`\n🚀 AIS Web UI started at: http://127.0.0.1:${this.port}`);
       console.log('Press Ctrl+C to stop the server\n');
 
       // Try to open browser
-      this.openBrowser(`http://localhost:${this.port}`);
+      if (open) this.openBrowser(`http://127.0.0.1:${this.port}`);
     });
 
     server.on('error', (err) => {
       if (err.code === 'EADDRINUSE') {
         console.log(`Port ${this.port} is already in use. Trying another port...`);
         this.port = this.getRandomHighPort();
-        this.start();
+        this.start({ open });
       } else {
         console.error('Server error:', err);
       }
     });
+    return server;
   }
 
   openBrowser(url) {
@@ -66,20 +69,28 @@ class UIServer {
   }
 
   handleRequest(req, res) {
-    // Enable CORS
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-
-    if (req.method === 'OPTIONS') {
-      res.writeHead(200);
-      res.end();
+    // This server can update local files and export credentials. Only its
+    // own page may access it from a browser, including on loopback.
+    const { host, origin } = req.headers;
+    const port = req.socket.localPort;
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (![`127.0.0.1:${port}`, `localhost:${port}`].includes(host) ||
+        (origin && origin !== `http://${host}`) || req.headers['sec-fetch-site'] === 'cross-site') {
+      res.writeHead(403);
+      res.end('Forbidden');
       return;
     }
-
-    // Parse URL
-    const urlParts = req.url.split('?');
-    const pathname = urlParts[0];
+    const pathname = req.url.split('?')[0];
+    try {
+      decodeURIComponent(pathname);
+    } catch {
+      res.writeHead(400);
+      res.end('Invalid path');
+      return;
+    }
+    req.setEncoding('utf8');
 
     // Serve static HTML page
     if (pathname === '/' || pathname === '/index.html') {
@@ -88,7 +99,11 @@ class UIServer {
     }
 
     // API Routes
-    if (pathname === '/api/presets' && req.method === 'GET') {
+    if (pathname === '/api/project' && req.method === 'GET') {
+      this.handleProject(res);
+    } else if (pathname.startsWith('/api/accounts/') && pathname.endsWith('/use') && req.method === 'POST') {
+      this.handleProject(res, decodeURIComponent(pathname.slice('/api/accounts/'.length, -'/use'.length)));
+    } else if (pathname === '/api/presets' && req.method === 'GET') {
       // Best-effort remote registry refresh (bounded timeout, silent fallback
       // to cache/built-ins) so the dropdown picks up new models without a release.
       require('./presets').ensureFreshPresets({ timeoutMs: 3000 })
@@ -154,9 +169,24 @@ class UIServer {
     res.end(html);
   }
 
+  handleProject(res, name) {
+    res.setHeader('Content-Type', 'application/json');
+    try {
+      if (name !== undefined && !this.config.setProjectAccount(name)) {
+        res.writeHead(404);
+        return res.end(JSON.stringify({ error: 'Account not found / 账号不存在' }));
+      }
+      res.end(JSON.stringify(this.config.getProjectStatus()));
+    } catch (error) {
+      res.writeHead(400);
+      res.end(JSON.stringify({ error: error.message }));
+    }
+  }
+
   handleGetAccounts(req, res) {
     try {
       const accounts = this.config.getAllAccounts();
+      for (const account of Object.values(accounts)) delete account.apiKey;
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(accounts));
     } catch (error) {
@@ -176,18 +206,17 @@ class UIServer {
         const data = JSON.parse(body);
         const { name, ...accountData } = data;
 
-        if (!name || !accountData.apiKey) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Name and API Key are required' }));
-          return;
+        if (this.config.accountExists(name)) {
+          res.writeHead(409, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: 'Account already exists / 账号名已存在，请修改名称或编辑原账号' }));
         }
-
+        validateAccount({ ...accountData, name }, this.config.projectRoot());
         this.config.addAccount(name, accountData);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ success: true, message: 'Account added successfully' }));
       } catch (error) {
-        res.writeHead(500, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: error.message }));
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: error instanceof SyntaxError ? 'Invalid JSON' : error.message }));
       }
     });
   }
@@ -204,18 +233,29 @@ class UIServer {
       try {
         const accountData = JSON.parse(body);
 
-        if (!this.config.accountExists(name)) {
+        const saved = this.config.getAccount(name);
+        if (!saved) {
           res.writeHead(404, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'Account not found' }));
           return;
         }
 
+        if (saved.type !== accountData.type) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: '更换工具请新建账号 / Create a separate account for a different tool' }));
+        }
+        if (!accountData.apiKey) accountData.apiKey = saved.apiKey;
+        delete accountData.lastCheck;
+        if (saved.type === accountData.type && (saved.apiUrl || '') === (accountData.apiUrl || '')) {
+          accountData.lastCheck = saved.lastCheck;
+        }
+        validateAccount({ ...accountData, name }, this.config.projectRoot());
         this.config.addAccount(name, accountData);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ success: true, message: 'Account updated successfully' }));
       } catch (error) {
-        res.writeHead(500, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: error.message }));
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: error instanceof SyntaxError ? 'Invalid JSON' : error.message }));
       }
     });
   }
@@ -262,49 +302,19 @@ class UIServer {
     req.on('end', () => {
       try {
         const data = JSON.parse(body);
-        const accounts = data.accounts || {};
-
-        let imported = 0;
-        let skipped = 0;
-
-        Object.keys(accounts).forEach(name => {
-          if (this.config.accountExists(name) && !data.overwrite) {
-            skipped++;
-          } else {
-            this.config.addAccount(name, accounts[name]);
-            imported++;
-          }
-        });
-
+        const result = this.config.globalConfig.importAccounts(data.accounts, data.overwrite === true);
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({
-          success: true,
-          imported,
-          skipped,
-          message: `Imported ${imported} accounts, skipped ${skipped} existing accounts`
-        }));
+        res.end(JSON.stringify({ success: true, ...result }));
       } catch (error) {
-        res.writeHead(500, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: error.message }));
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: error instanceof SyntaxError ? 'Invalid JSON' : error.message }));
       }
     });
   }
 
   handleCheckAccount(req, res, pathname) {
-    const name = decodeURIComponent(pathname.split('/api/accounts/')[1].replace('/check', ''));
-
-    const saveCheckResult = (status, error = null) => {
-      const account = this.config.getAccount(name);
-      if (account) {
-        account.lastCheck = {
-          status,
-          error,
-          timestamp: new Date().toISOString()
-        };
-        this.config.addAccount(name, account);
-      }
-    };
-
+    const name = decodeURIComponent(pathname.slice('/api/accounts/'.length, -'/check'.length));
+    res.setHeader('Content-Type', 'application/json');
     try {
       const account = this.config.getAccount(name);
       if (!account) {
@@ -313,120 +323,61 @@ class UIServer {
         return;
       }
 
-      // Basic check - if API key exists, consider it potentially available
-      if (!account.apiKey) {
-        saveCheckResult('unavailable', 'No API key configured');
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({
-          success: true,
-          status: 'unavailable',
-          error: 'No API key configured'
-        }));
-        return;
-      }
-
-      // For now, just check if the configuration is complete
-      let status = 'available';
-
-      // Check if API URL is accessible (for CCR and custom endpoints)
-      if (account.apiUrl) {
-        const https = require('https');
-        const http = require('http');
-
+      // Reachability only. Never send a stored key or claim authentication
+      // succeeded based on an unauthenticated HEAD request.
+      const target = account.apiUrl || agentFor(account.type)?.baseUrl || {
+        Claude: 'https://api.anthropic.com', Codex: 'https://api.openai.com/v1'
+      }[account.type];
+      let done = false;
+      let timer;
+      const finish = (status, error = null, statusCode) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
         try {
-          const url = new URL(account.apiUrl);
-          const client = url.protocol === 'https:' ? https : http;
-
-          const options = {
-            hostname: url.hostname,
-            port: url.port || (url.protocol === 'https:' ? 443 : 80),
-            path: '/',
-            method: 'HEAD',
-            timeout: 3000
-          };
-
-          let responded = false;
-
-          const request = client.request(options, (response) => {
-            if (responded) return;
-            responded = true;
-
-            if (response.statusCode >= 200 && response.statusCode < 500) {
-              status = 'available';
-            } else {
-              status = 'unstable';
-            }
-
-            saveCheckResult(status);
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({
-              success: true,
-              status,
-              statusCode: response.statusCode
-            }));
-          });
-
-          request.on('error', (error) => {
-            if (responded) return;
-            responded = true;
-
-            // Connection refused, host not found, etc. = unavailable
-            const isUnavailable = error.code === 'ECONNREFUSED' ||
-                                  error.code === 'ENOTFOUND' ||
-                                  error.code === 'EHOSTUNREACH';
-
-            const status = isUnavailable ? 'unavailable' : 'unstable';
-            saveCheckResult(status, error.message);
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({
-              success: true,
-              status,
-              error: error.message
-            }));
-          });
-
-          request.on('timeout', () => {
-            if (responded) return;
-            responded = true;
-
-            request.destroy();
-            saveCheckResult('unavailable', 'Connection timeout');
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({
-              success: true,
-              status: 'unavailable',
-              error: 'Connection timeout'
-            }));
-          });
-
-          request.end();
-        } catch (e) {
-          saveCheckResult('available');
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({
-            success: true,
-            status: 'available',
-            message: 'Configuration looks valid'
-          }));
+          // A probe can outlive an edit, deletion or even recreation under the
+          // same name. Never attach its result to a different endpoint.
+          const store = this.config.globalConfig;
+          const config = store.read();
+          const current = config.accounts[name];
+          if (current?.id !== account.id || current.type !== account.type ||
+              (current.apiUrl || '') !== (account.apiUrl || '')) {
+            res.writeHead(409);
+            return res.end(JSON.stringify({ error: '账号或地址已变化，请重新检测 / Account changed. Please retry.' }));
+          }
+          current.lastCheck = { status, error, timestamp: new Date().toISOString() };
+          store.save(config);
+          res.writeHead(200);
+          res.end(JSON.stringify({ success: true, status, error, statusCode }));
+        } catch {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Failed to save result' }));
         }
-      } else {
-        // No API URL, just check if key exists
-        saveCheckResult('available');
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({
-          success: true,
-          status: 'available',
-          message: 'Configuration looks valid'
-        }));
-      }
-    } catch (error) {
-      saveCheckResult('unavailable', error.message);
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({
-        success: true,
-        status: 'unavailable',
-        error: error.message
-      }));
+      };
+      if (!target) return finish('unstable', 'No Base URL');
+      if (validateBaseUrl(target) !== true) return finish('unavailable', 'Invalid Base URL');
+      const url = new URL(target);
+      const client = url.protocol === 'https:' ? require('https') : http;
+      const request = client.request(url, { method: 'HEAD' }, response => {
+        response.resume();
+        finish(response.statusCode < 500 ? 'available' : 'unstable', null, response.statusCode);
+      });
+      request.on('error', error => finish('unavailable', error.code || 'Connection error'));
+      // A socket idle timeout does not include DNS and connection setup.
+      timer = setTimeout(() => {
+        request.destroy();
+        finish('unavailable', 'Connection timeout');
+      }, 3000);
+      res.once('close', () => {
+        clearTimeout(timer);
+        if (done) return;
+        done = true;
+        request.destroy();
+      });
+      request.end();
+    } catch {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 'unavailable', error: 'Invalid configuration' }));
     }
   }
 
@@ -733,287 +684,84 @@ class UIServer {
     }
   }
 
-  // Helper functions for env handlers
-  getClaudeUserConfigPath() {
-    // Use ConfigManager's method for consistency
-    const claudeConfigPath = this.config.getClaudeUserConfigPath();
-
-    // If config exists, return it; otherwise, use default path
-    if (claudeConfigPath) {
-      return claudeConfigPath;
-    }
-
-    // Fallback to default location
-    const path = require('path');
-    const home = process.env.HOME || process.env.USERPROFILE;
-    if (!home) return null;
-
-    return path.join(home, '.claude', 'settings.json');
-  }
-
-  readClaudeProjectConfig(projectRoot) {
-    const path = require('path');
-    const fs = require('fs');
-    const claudeConfigFile = path.join(projectRoot, '.claude', 'settings.local.json');
-
-    if (!fs.existsSync(claudeConfigFile)) {
-      return { env: {} };
-    }
-
-    try {
-      const data = fs.readFileSync(claudeConfigFile, 'utf8');
-      const config = JSON.parse(data);
-      // Ensure env property exists
-      if (!config.env) {
-        config.env = {};
-      }
-      return config;
-    } catch (error) {
-      return { env: {} };
-    }
-  }
-
-  writeClaudeProjectConfig(claudeConfig, projectRoot) {
-    const path = require('path');
-    const fs = require('fs');
-    const claudeDir = path.join(projectRoot, '.claude');
-    const claudeConfigFile = path.join(claudeDir, 'settings.local.json');
-
-    if (!fs.existsSync(claudeDir)) {
-      fs.mkdirSync(claudeDir, { recursive: true });
-    }
-
-    // Read existing config and merge with new env
-    let existingConfig = {};
-    if (fs.existsSync(claudeConfigFile)) {
-      try {
-        const data = fs.readFileSync(claudeConfigFile, 'utf8');
-        existingConfig = JSON.parse(data);
-      } catch (error) {
-        // If parsing fails, start fresh
-      }
-    }
-
-    // Merge env property
-    existingConfig.env = claudeConfig.env || {};
-
-    fs.writeFileSync(claudeConfigFile, JSON.stringify(existingConfig, null, 2), 'utf8');
-  }
-
-  readClaudeUserConfig() {
-    const fs = require('fs');
-    const claudeConfigPath = this.getClaudeUserConfigPath();
-
-    if (!claudeConfigPath || !fs.existsSync(claudeConfigPath)) {
-      return { env: {} };
-    }
-
-    try {
-      const data = fs.readFileSync(claudeConfigPath, 'utf8');
-      const config = JSON.parse(data);
-      // Ensure env property exists
-      if (!config.env) {
-        config.env = {};
-      }
-      return config;
-    } catch (error) {
-      return { env: {} };
-    }
-  }
-
-  writeClaudeUserConfig(claudeConfig) {
-    const fs = require('fs');
-    const path = require('path');
-    const claudeConfigPath = this.getClaudeUserConfigPath();
-
-    if (!claudeConfigPath) {
-      throw new Error('Could not determine Claude config path');
-    }
-
-    const claudeConfigDir = path.dirname(claudeConfigPath);
-    if (!fs.existsSync(claudeConfigDir)) {
-      fs.mkdirSync(claudeConfigDir, { recursive: true });
-    }
-
-    // Read existing config and merge with new env
-    let existingConfig = {};
-    if (fs.existsSync(claudeConfigPath)) {
-      try {
-        const data = fs.readFileSync(claudeConfigPath, 'utf8');
-        existingConfig = JSON.parse(data);
-      } catch (error) {
-        // If parsing fails, start fresh
-      }
-    }
-
-    // Merge env property
-    existingConfig.env = claudeConfig.env || {};
-
-    fs.writeFileSync(claudeConfigPath, JSON.stringify(existingConfig, null, 2), 'utf8');
-  }
-
   handleGetEnv(req, res) {
+    res.setHeader('Content-Type', 'application/json');
     try {
-      const url = new URL(req.url, `http://${req.headers.host}`);
-      const level = url.searchParams.get('level') || 'all';
-
-      let result = {
-        project: null,
-        user: null
-      };
-
-      const projectRoot = this.config.findProjectRoot();
-      if (projectRoot && (level === 'all' || level === 'project')) {
-        const projectConfig = this.readClaudeProjectConfig(projectRoot);
-        result.project = {
-          path: projectRoot,
-          configPath: require('path').join(projectRoot, '.claude', 'settings.local.json'),
-          env: projectConfig.env || {}
-        };
+      const levels = new URL(req.url, 'http://localhost').searchParams.getAll('level');
+      const level = levels[0] ?? 'all';
+      if (levels.length > 1 || !['all', 'user', 'project'].includes(level)) {
+        throw new Error('Invalid level / 请选择 all、project 或 user');
       }
-
-      if (level === 'all' || level === 'user') {
-        const userConfig = this.readClaudeUserConfig();
-        result.user = {
-          configPath: this.getClaudeUserConfigPath(),
-          env: userConfig.env || {}
-        };
+      const result = { project: null, user: null };
+      const root = this.config.findProjectRoot();
+      if (root && level !== 'user') {
+        const { file, env } = settings.envScope(this.config, 'project');
+        result.project = { path: root, configPath: file, env };
       }
-
-      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (level !== 'project') {
+        const { file, env } = settings.envScope(this.config, 'user');
+        result.user = { configPath: file, env };
+      }
       res.end(JSON.stringify(result));
     } catch (error) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.writeHead(400);
       res.end(JSON.stringify({ error: error.message }));
     }
   }
 
-  handleSetEnv(req, res) {
-    let body = '';
-    req.on('data', chunk => {
-      body += chunk.toString();
-    });
-
-    req.on('end', () => {
-      try {
-        const data = JSON.parse(body);
-        const { key, value, level } = data;
-
-        if (!key || value === undefined) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Key and value are required' }));
-          return;
-        }
-
-        const targetLevel = level || 'user';
-
-        if (targetLevel === 'project') {
-          const projectRoot = this.config.findProjectRoot();
-          if (!projectRoot) {
-            res.writeHead(400, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: 'Not in a project directory' }));
-            return;
-          }
-          const projectConfig = this.readClaudeProjectConfig(projectRoot);
-          projectConfig.env = projectConfig.env || {};
-          projectConfig.env[key] = value;
-          this.writeClaudeProjectConfig(projectConfig, projectRoot);
-        } else {
-          const userConfig = this.readClaudeUserConfig();
-          userConfig.env = userConfig.env || {};
-          userConfig.env[key] = value;
-          this.writeClaudeUserConfig(userConfig);
-        }
-
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ success: true, message: 'Environment variable set successfully' }));
-      } catch (error) {
-        res.writeHead(500, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: error.message }));
+  async handleSetEnv(req, res, clear = false) {
+    res.setHeader('Content-Type', 'application/json');
+    try {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      const data = JSON.parse(body);
+      if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Invalid JSON');
+      const { key, value, level = clear ? undefined : 'user' } = data;
+      const query = new URL(req.url, 'http://localhost').searchParams.getAll('level');
+      if (query.length > 1 || (query.length && query[0] !== data.level)) {
+        throw new Error('Please specify level in the JSON body / 请在请求体指定配置范围');
       }
-    });
+      if (!clear && (!settings.validKey(key) || !settings.validValue(value))) {
+        throw new Error('Invalid name or value / 请输入大写变量名和非空字符串值');
+      }
+      const scope = settings.envScope(this.config, level);
+      if (clear) {
+        for (const name of Object.keys(scope.env)) delete scope.env[name];
+      } else {
+        scope.env[key] = value;
+      }
+      scope.save();
+      res.end(JSON.stringify({ success: true, message: clear
+        ? 'Environment variables cleared successfully' : 'Environment variable set successfully' }));
+    } catch (error) {
+      res.writeHead(400);
+      res.end(JSON.stringify({ error: error instanceof SyntaxError ? 'Invalid JSON' : error.message }));
+    }
   }
 
   handleDeleteEnv(req, res, pathname) {
-    const url = new URL(req.url, `http://${req.headers.host}`);
-    const level = url.searchParams.get('level') || 'user';
-    const key = decodeURIComponent(pathname.split('/api/env/')[1]);
-
+    res.setHeader('Content-Type', 'application/json');
     try {
-      if (!key) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Key is required' }));
-        return;
+      const levels = new URL(req.url, 'http://localhost').searchParams.getAll('level');
+      const key = decodeURIComponent(pathname.slice('/api/env/'.length));
+      if (levels.length > 1 || !settings.validKey(key)) throw new Error('Invalid level or variable name');
+      const scope = settings.envScope(this.config, levels[0] ?? 'user');
+      if (!Object.hasOwn(scope.env, key)) {
+        res.writeHead(404);
+        return res.end(JSON.stringify({ error: 'Environment variable not found' }));
       }
-
-      if (level === 'project') {
-        const projectRoot = this.config.findProjectRoot();
-        if (!projectRoot) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Not in a project directory' }));
-          return;
-        }
-        const projectConfig = this.readClaudeProjectConfig(projectRoot);
-        if (!projectConfig.env || !projectConfig.env[key]) {
-          res.writeHead(404, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Environment variable not found' }));
-          return;
-        }
-        delete projectConfig.env[key];
-        this.writeClaudeProjectConfig(projectConfig, projectRoot);
-      } else {
-        const userConfig = this.readClaudeUserConfig();
-        if (!userConfig.env || !userConfig.env[key]) {
-          res.writeHead(404, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Environment variable not found' }));
-          return;
-        }
-        delete userConfig.env[key];
-        this.writeClaudeUserConfig(userConfig);
-      }
-
-      res.writeHead(200, { 'Content-Type': 'application/json' });
+      delete scope.env[key];
+      scope.save();
       res.end(JSON.stringify({ success: true, message: 'Environment variable deleted successfully' }));
     } catch (error) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.writeHead(400);
       res.end(JSON.stringify({ error: error.message }));
     }
   }
 
   handleClearEnv(req, res) {
-    let body = '';
-    req.on('data', chunk => {
-      body += chunk.toString();
-    });
-
-    req.on('end', () => {
-      try {
-        const data = body ? JSON.parse(body) : {};
-        const level = data.level || 'user';
-
-        if (level === 'project') {
-          const projectRoot = this.config.findProjectRoot();
-          if (!projectRoot) {
-            res.writeHead(400, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: 'Not in a project directory' }));
-            return;
-          }
-          const projectConfig = this.readClaudeProjectConfig(projectRoot);
-          projectConfig.env = {};
-          this.writeClaudeProjectConfig(projectConfig, projectRoot);
-        } else {
-          const userConfig = this.readClaudeUserConfig();
-          userConfig.env = {};
-          this.writeClaudeUserConfig(userConfig);
-        }
-
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ success: true, message: 'Environment variables cleared successfully' }));
-      } catch (error) {
-        res.writeHead(500, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: error.message }));
-      }
-    });
+    // Clearing always requires the caller to explicitly choose a target.
+    return this.handleSetEnv(req, res, true);
   }
 
   getHTMLContent() {
@@ -1024,508 +772,7 @@ class UIServer {
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>AIS - Account Manager</title>
     <style>
-        :root {
-            --bg-gradient-start: #667eea;
-            --bg-gradient-end: #764ba2;
-            --card-bg: #ffffff;
-            --card-shadow: rgba(0, 0, 0, 0.1);
-            --card-shadow-hover: rgba(0, 0, 0, 0.15);
-            --text-primary: #333333;
-            --text-secondary: #666666;
-            --text-tertiary: #999999;
-            --border-color: #eeeeee;
-            --input-bg: #ffffff;
-            --input-border: #dddddd;
-            --modal-bg: rgba(0, 0, 0, 0.5);
-            --header-text: #ffffff;
-        }
-
-        [data-theme="dark"] {
-            --bg-gradient-start: #1a1a2e;
-            --bg-gradient-end: #16213e;
-            --card-bg: #2d2d44;
-            --card-shadow: rgba(0, 0, 0, 0.3);
-            --card-shadow-hover: rgba(0, 0, 0, 0.5);
-            --text-primary: #e0e0e0;
-            --text-secondary: #b0b0b0;
-            --text-tertiary: #808080;
-            --border-color: #404060;
-            --input-bg: #1f1f35;
-            --input-border: #404060;
-            --modal-bg: rgba(0, 0, 0, 0.7);
-            --header-text: #ffffff;
-        }
-
-        * {
-            margin: 0;
-            padding: 0;
-            box-sizing: border-box;
-        }
-
-        body {
-            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
-            background: linear-gradient(135deg, var(--bg-gradient-start) 0%, var(--bg-gradient-end) 100%);
-            min-height: 100vh;
-            padding: 20px;
-            transition: background 0.3s ease;
-        }
-
-        .container {
-            max-width: 1200px;
-            margin: 0 auto;
-        }
-
-        .header {
-            text-align: center;
-            color: var(--header-text);
-            margin-bottom: 30px;
-            position: relative;
-        }
-
-        .header h1 {
-            font-size: 2.5rem;
-            margin-bottom: 10px;
-        }
-
-        .header p {
-            font-size: 1.1rem;
-            opacity: 0.9;
-        }
-
-        .settings-bar {
-            position: absolute;
-            top: 0;
-            right: 0;
-            display: flex;
-            gap: 15px;
-            align-items: center;
-        }
-
-        .lang-toggle {
-            background: rgba(255, 255, 255, 0.2);
-            border: 1px solid rgba(255, 255, 255, 0.3);
-            color: white;
-            padding: 8px 15px;
-            border-radius: 5px;
-            cursor: pointer;
-            font-size: 14px;
-            transition: all 0.3s;
-            min-width: 80px;
-            text-align: center;
-        }
-
-        .lang-toggle:hover {
-            background: rgba(255, 255, 255, 0.3);
-        }
-
-        /* Theme Switch */
-        .theme-switch-wrapper {
-            display: flex;
-            align-items: center;
-            gap: 10px;
-        }
-
-        .theme-switch-label {
-            color: white;
-            font-size: 14px;
-            opacity: 0.9;
-        }
-
-        .theme-switch {
-            position: relative;
-            display: inline-block;
-            width: 52px;
-            height: 26px;
-        }
-
-        .theme-switch input {
-            opacity: 0;
-            width: 0;
-            height: 0;
-        }
-
-        .theme-slider {
-            position: absolute;
-            cursor: pointer;
-            top: 0;
-            left: 0;
-            right: 0;
-            bottom: 0;
-            background-color: rgba(255, 255, 255, 0.3);
-            border: 1px solid rgba(255, 255, 255, 0.4);
-            transition: 0.4s;
-            border-radius: 26px;
-        }
-
-        .theme-slider:before {
-            position: absolute;
-            content: "☀️";
-            height: 20px;
-            width: 20px;
-            left: 3px;
-            bottom: 2px;
-            background-color: white;
-            transition: 0.4s;
-            border-radius: 50%;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            font-size: 12px;
-            line-height: 20px;
-        }
-
-        .theme-switch input:checked + .theme-slider {
-            background-color: rgba(255, 255, 255, 0.5);
-        }
-
-        .theme-switch input:checked + .theme-slider:before {
-            transform: translateX(26px);
-            content: "🌙";
-        }
-
-        .theme-slider:hover {
-            background-color: rgba(255, 255, 255, 0.4);
-        }
-
-        .controls {
-            display: flex;
-            gap: 10px;
-            margin-bottom: 20px;
-            flex-wrap: wrap;
-        }
-
-        .btn {
-            padding: 10px 20px;
-            border: none;
-            border-radius: 5px;
-            cursor: pointer;
-            font-size: 14px;
-            font-weight: 500;
-            transition: all 0.3s;
-        }
-
-        .btn-primary {
-            background: #4CAF50;
-            color: white;
-        }
-
-        .btn-primary:hover {
-            background: #45a049;
-        }
-
-        .btn-secondary {
-            background: #2196F3;
-            color: white;
-        }
-
-        .btn-secondary:hover {
-            background: #0b7dda;
-        }
-
-        .btn-danger {
-            background: #f44336;
-            color: white;
-        }
-
-        .btn-danger:hover {
-            background: #da190b;
-        }
-
-        .btn-small {
-            padding: 5px 10px;
-            font-size: 12px;
-        }
-
-        .search-box {
-            flex: 1;
-            min-width: 200px;
-        }
-
-        .search-box input {
-            width: 100%;
-            padding: 10px;
-            border: 1px solid var(--input-border);
-            border-radius: 5px;
-            font-size: 14px;
-            background: var(--input-bg);
-            color: var(--text-primary);
-        }
-
-        .filter-box {
-            min-width: 150px;
-        }
-
-        .filter-box select {
-            width: 100%;
-            padding: 10px;
-            border: 1px solid var(--input-border);
-            border-radius: 5px;
-            font-size: 14px;
-            background: var(--input-bg);
-            color: var(--text-primary);
-            cursor: pointer;
-        }
-
-        .view-toggle {
-            display: flex;
-            gap: 5px;
-            background: var(--input-bg);
-            border: 1px solid var(--input-border);
-            border-radius: 5px;
-            padding: 3px;
-        }
-
-        .view-toggle-btn {
-            padding: 8px 15px;
-            border: none;
-            background: transparent;
-            color: var(--text-secondary);
-            cursor: pointer;
-            border-radius: 3px;
-            font-size: 14px;
-            transition: all 0.3s;
-            display: flex;
-            align-items: center;
-            gap: 5px;
-        }
-
-        .view-toggle-btn:hover {
-            background: var(--border-color);
-        }
-
-        .view-toggle-btn.active {
-            background: #4CAF50;
-            color: white;
-        }
-
-        .accounts-grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fill, minmax(350px, 1fr));
-            gap: 20px;
-        }
-
-        .accounts-list {
-            display: flex;
-            flex-direction: column;
-            gap: 10px;
-        }
-
-        .account-list-item {
-            background: var(--card-bg);
-            border-radius: 8px;
-            padding: 15px 20px;
-            box-shadow: 0 2px 4px var(--card-shadow);
-            transition: all 0.3s;
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            border-left: 4px solid transparent;
-        }
-
-        .account-list-item:hover {
-            box-shadow: 0 4px 8px var(--card-shadow-hover);
-            transform: translateX(5px);
-        }
-
-        .account-list-item.type-claude {
-            border-left-color: #1976d2;
-        }
-
-        .account-list-item.type-codex {
-            border-left-color: #7b1fa2;
-        }
-
-        .account-list-item.type-droids {
-            border-left-color: #388e3c;
-        }
-
-        .account-list-item.type-ccr {
-            border-left-color: #ff9800;
-        }
-
-        .account-list-item.type-other {
-            border-left-color: #f57c00;
-        }
-
-        .account-list-left {
-            display: flex;
-            align-items: center;
-            gap: 20px;
-            flex: 1;
-        }
-
-        .account-list-info {
-            display: flex;
-            flex-direction: column;
-            gap: 5px;
-        }
-
-        .account-list-name {
-            font-size: 16px;
-            font-weight: 600;
-            color: var(--text-primary);
-        }
-
-        .account-list-details {
-            display: flex;
-            gap: 15px;
-            align-items: center;
-            font-size: 13px;
-            color: var(--text-secondary);
-        }
-
-        .account-list-right {
-            display: flex;
-            align-items: center;
-            gap: 10px;
-        }
-
-        .account-card {
-            background: var(--card-bg);
-            border-radius: 10px;
-            padding: 20px;
-            box-shadow: 0 4px 6px var(--card-shadow);
-            transition: transform 0.3s, box-shadow 0.3s;
-            display: flex;
-            flex-direction: column;
-            min-height: 200px;
-            border-left: 4px solid transparent;
-        }
-
-        .account-card:hover {
-            transform: translateY(-5px);
-            box-shadow: 0 6px 12px var(--card-shadow-hover);
-        }
-
-        .account-card.type-claude {
-            border-left-color: #1976d2;
-        }
-
-        .account-card.type-codex {
-            border-left-color: #7b1fa2;
-        }
-
-        .account-card.type-droids {
-            border-left-color: #388e3c;
-        }
-
-        .account-card.type-ccr {
-            border-left-color: #ff9800;
-        }
-
-        .account-card.type-other {
-            border-left-color: #f57c00;
-        }
-
-        .account-content {
-            flex: 1;
-        }
-
-        .account-header {
-            display: flex;
-            justify-content: space-between;
-            align-items: start;
-            margin-bottom: 15px;
-        }
-
-        .account-name-wrapper {
-            display: flex;
-            align-items: center;
-            gap: 8px;
-        }
-
-        .account-name {
-            font-size: 1.4rem;
-            font-weight: 600;
-            color: var(--text-primary);
-        }
-
-        .account-type {
-            display: inline-block;
-            padding: 4px 8px;
-            border-radius: 4px;
-            font-size: 12px;
-            font-weight: 500;
-        }
-
-        .account-status-wrapper {
-            display: flex;
-            align-items: center;
-            gap: 8px;
-        }
-
-        .account-status {
-            display: inline-block;
-            width: 12px;
-            height: 12px;
-            border-radius: 50%;
-        }
-
-        .account-status.available {
-            background: #4CAF50;
-        }
-
-        .account-status.unstable {
-            background: #FF9800;
-        }
-
-        .account-status.unavailable {
-            background: #f44336;
-        }
-
-        .account-status.unknown {
-            background: #9E9E9E;
-        }
-
-        .account-type.type-claude {
-            background: #e3f2fd;
-            color: #1976d2;
-        }
-
-        .account-type.type-codex {
-            background: #f3e5f5;
-            color: #7b1fa2;
-        }
-
-        .account-type.type-droids {
-            background: #e8f5e9;
-            color: #388e3c;
-        }
-
-        .account-type.type-ccr {
-            background: #fff3e0;
-            color: #ff9800;
-        }
-
-        .account-type.type-other {
-            background: #fafafa;
-            color: #757575;
-        }
-
-        .account-info {
-            margin-bottom: 10px;
-        }
-
-        .info-label {
-            font-weight: 600;
-            color: var(--text-secondary);
-            font-size: 13px;
-        }
-
-        .info-value {
-            color: var(--text-primary);
-            font-size: 14px;
-            margin-top: 2px;
-            word-break: break-all;
-        }
-
-        .account-actions {
-            display: flex;
-            gap: 10px;
-            margin-top: auto;
-            padding-top: 15px;
-            border-top: 1px solid var(--border-color);
-        }
+        ${fs.readFileSync(path.join(__dirname, 'ui', 'accounts.css'), 'utf8')}
 
         .modal {
             display: none;
@@ -1591,7 +838,7 @@ class UIServer {
 
         .form-grid {
             display: grid;
-            grid-template-columns: 1fr 1fr;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
             gap: 0 15px;
         }
 
@@ -1659,8 +906,10 @@ class UIServer {
 
         .toast {
             position: fixed;
-            top: 20px;
+            bottom: 20px;
             right: 20px;
+            max-width: calc(100% - 40px);
+            overflow-wrap: anywhere;
             background: #333;
             color: white;
             padding: 15px 20px;
@@ -1671,11 +920,18 @@ class UIServer {
         }
 
         .toast.success {
-            background: #4CAF50;
+            background: var(--accent);
+            color: var(--on-accent);
         }
 
         .toast.error {
-            background: #f44336;
+            background: #b13333;
+        }
+
+        .toast.warning {
+            background: var(--warning-bg);
+            color: var(--warning);
+            border: 1px solid currentColor;
         }
 
         @keyframes slideIn {
@@ -1691,49 +947,6 @@ class UIServer {
 
         .hidden {
             display: none;
-        }
-
-        .advanced-toggle {
-            display: flex;
-            align-items: center;
-            gap: 8px;
-            cursor: pointer;
-            color: var(--text-secondary);
-            font-size: 14px;
-            font-weight: 500;
-            padding: 8px 0;
-            user-select: none;
-            transition: color 0.2s;
-        }
-
-        .advanced-toggle:hover {
-            color: var(--text-primary);
-        }
-
-        .advanced-toggle-icon {
-            transition: transform 0.3s;
-            font-size: 12px;
-        }
-
-        .advanced-toggle-icon.expanded {
-            transform: rotate(90deg);
-        }
-
-        .advanced-content {
-            max-height: 0;
-            overflow: hidden;
-            transition: max-height 0.3s ease-out, opacity 0.3s ease-out;
-            opacity: 0;
-        }
-
-        .advanced-content.expanded {
-            max-height: 2000px;
-            overflow-y: auto;
-            opacity: 1;
-        }
-
-        .advanced-content > div {
-            margin-top: 10px;
         }
 
         .model-group-item {
@@ -1819,71 +1032,32 @@ class UIServer {
             border-radius: 12px;
             font-size: 11px;
             font-weight: 600;
-            background: #4CAF50;
-            color: white;
+            background: var(--accent);
+            color: var(--on-accent);
             margin-left: 8px;
         }
 
-        /* Tab Navigation */
-        .tab-navigation {
-            display: flex;
-            gap: 10px;
-            margin-bottom: 20px;
-            border-bottom: 2px solid var(--border-color);
-        }
-
-        .tab-btn {
-            padding: 12px 24px;
-            border: none;
-            background: transparent;
-            color: var(--text-secondary);
-            font-size: 16px;
-            font-weight: 500;
-            cursor: pointer;
-            border-bottom: 3px solid transparent;
-            transition: all 0.3s;
-            margin-bottom: -2px;
-        }
-
-        .tab-btn:hover {
-            color: var(--text-primary);
-            background: rgba(0, 0, 0, 0.05);
-        }
-
-        [data-theme="dark"] .tab-btn:hover {
-            background: rgba(255, 255, 255, 0.05);
-        }
-
-        .tab-btn.active {
-            color: #667eea;
-            border-bottom-color: #667eea;
-        }
-
-        .tab-content {
-            display: none;
-        }
-
-        .tab-content.active {
-            display: block;
-        }
     </style>
 </head>
 <body>
     <div class="container">
-        <div class="header">
+        <header class="header">
+            <h1>
+                <svg width="32" height="32" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+                    <rect width="32" height="32" rx="9" fill="var(--accent)"/>
+                    <path d="M7 12h18l-5-5M25 20H7l5 5" stroke="var(--on-accent)" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+                </svg>
+                <span data-i18n="title">AIS 账号管理器</span>
+            </h1>
             <div class="settings-bar">
-                <div class="theme-switch-wrapper">
-                    <span class="theme-switch-label" id="themeSwitchLabel" data-i18n="themeLabel">主题</span>
-                    <label class="theme-switch">
-                        <input type="checkbox" id="themeToggle" onchange="toggleTheme()">
-                        <span class="theme-slider"></span>
-                    </label>
-                </div>
-                <button class="lang-toggle" onclick="toggleLanguage()" id="langToggle">English</button>
+                <label class="theme-switch">
+                    <span id="themeSwitchLabel" data-i18n="themeLabel">深色</span>
+                    <input type="checkbox" id="themeToggle" onchange="toggleTheme()">
+                    <span class="theme-slider"></span>
+                </label>
+                <button class="btn btn-secondary btn-small" onclick="toggleLanguage()" id="langToggle">English</button>
             </div>
-            <h1 data-i18n="title">AIS 账号管理器</h1>
-            <p data-i18n="subtitle">管理你的 AI 账号配置</p>
-        </div>
+        </header>
 
         <!-- Tab Navigation -->
         <div class="tab-navigation">
@@ -1894,26 +1068,49 @@ class UIServer {
 
         <!-- Accounts Tab -->
         <div id="accountsTab" class="tab-content active">
+            <template id="copyIcon">
+                <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+                    <rect x="5" y="5" width="9" height="9" rx="2"/>
+                    <path d="M3 10H2V2h8v1"/>
+                </svg>
+            </template>
+            <div class="project-panel">
+                <div class="project-title">
+                    <svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                        <path d="M2 5q0-2 2-2h4l2 2h6q2 0 2 2v8q0 2-2 2H4q-2 0-2-2z"/>
+                    </svg>
+                    <strong data-i18n="project">当前项目</strong>
+                    <code id="projectPath" aria-live="polite"></code>
+                    <button id="refresh" class="btn-icon" onclick="loadAccounts()">
+                        <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+                            <path d="M17 8A7 7 0 1 0 17 13M17 3v5h-5"/>
+                        </svg>
+                    </button>
+                </div>
+                <div id="bindings" aria-live="polite"></div>
+            </div>
             <div class="controls">
                 <div class="search-box">
-                    <input type="text" id="searchInput" data-i18n-placeholder="searchPlaceholder" placeholder="搜索账号...">
+                    <input type="search" id="searchInput" data-i18n-placeholder="searchPlaceholder" placeholder="搜索账号、#ID、工具、模型或地址…">
                 </div>
                 <div class="filter-box">
                     <select id="typeFilter" onchange="renderAccounts()">
                         <option value="" data-i18n="allTypes">所有类型</option>
-                        <option value="Claude">Claude</option>
+                        <option value="cc">Claude Code + CCR + Other</option>
+                        <option value="Claude">Claude Code</option>
                         <option value="Codex">Codex</option>
                         <option value="CCR">CCR</option>
                         <option value="Droids">Droids</option>
                         <option value="Other" data-i18n="other">其他</option>
+                        <optgroup id="agentFilterOptions"></optgroup>
                     </select>
                 </div>
                 <div class="view-toggle">
                     <button class="view-toggle-btn active" id="gridViewBtn" onclick="switchView('grid')" title="块视图">
-                        <span>⊞</span>
+                        <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M1 1h6v6H1zM9 1h6v6H9zM1 9h6v6H1zM9 9h6v6H9z"/></svg>
                     </button>
                     <button class="view-toggle-btn" id="listViewBtn" onclick="switchView('list')" title="列表视图">
-                        <span>☰</span>
+                        <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M1 2h14v2H1zM1 7h14v2H1zM1 12h14v2H1z"/></svg>
                     </button>
                 </div>
                 <button class="btn btn-primary" onclick="showAddModal()" data-i18n="addAccount">+ 添加账号</button>
@@ -1925,8 +1122,12 @@ class UIServer {
             <div id="accountsContainer" class="accounts-grid"></div>
             <div id="emptyState" class="empty-state hidden">
                 <h2 data-i18n="noAccounts">还没有账号</h2>
-                <p data-i18n="getStarted">开始添加你的第一个账号吧</p>
-                <button class="btn btn-primary" onclick="showAddModal()" data-i18n="addAccount">+ 添加账号</button>
+                <p data-i18n="getStarted">添加后选择「保存并使用」，即可为当前项目配置对应工具。</p>
+                <button class="btn btn-primary" onclick="showAddModal('Claude')">+ Claude Code</button>
+                <button class="btn btn-primary" onclick="showAddModal('Codex')">+ Codex</button>
+                <select id="addAgent" class="btn btn-secondary" onchange="if (this.value) showAddModal(this.value); this.value = ''">
+                    <option value="" data-i18n="moreAgents">+ 更多工具</option>
+                </select>
             </div>
         </div>
         <!-- End Accounts Tab -->
@@ -1947,10 +1148,10 @@ class UIServer {
                 </div>
                 <div class="view-toggle">
                     <button class="view-toggle-btn active" id="mcpGridViewBtn" onclick="switchMcpView('grid')" title="块视图">
-                        <span>⊞</span>
+                        <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M1 1h6v6H1zM9 1h6v6H9zM1 9h6v6H1zM9 9h6v6H9z"/></svg>
                     </button>
                     <button class="view-toggle-btn" id="mcpListViewBtn" onclick="switchMcpView('list')" title="列表视图">
-                        <span>☰</span>
+                        <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M1 2h14v2H1zM1 7h14v2H1zM1 12h14v2H1z"/></svg>
                     </button>
                 </div>
                 <button class="btn btn-primary" onclick="showAddMcpModal()" data-i18n="addMcpServer">+ 添加 MCP 服务器</button>
@@ -1979,6 +1180,7 @@ class UIServer {
                 <button class="btn btn-primary" onclick="showAddEnvModal()" data-i18n="addEnvVar">+ 添加环境变量</button>
             </div>
 
+            <p id="envLoadError" role="alert"></p>
             <div id="envContainer" class="env-container"></div>
             <div id="envEmptyState" class="empty-state hidden">
                 <h2 data-i18n="noEnvVars">还没有环境变量</h2>
@@ -1990,131 +1192,148 @@ class UIServer {
     </div>
 
     <!-- Add/Edit Account Modal -->
-    <div id="accountModal" class="modal">
-        <div class="modal-content">
-            <div class="modal-header" id="modalTitle" data-i18n="addAccountTitle">添加账号</div>
-            <form id="accountForm" onsubmit="saveAccount(event)">
-                <div class="form-grid">
-                    <div class="form-group">
-                        <label for="accountType" data-i18n="type">类型 *</label>
-                        <select id="accountType" required onchange="toggleModelFields()">
-                            <option value="Claude">Claude</option>
-                            <option value="Codex">Codex</option>
-                            <option value="CCR">CCR</option>
-                            <option value="Droids">Droids</option>
-                            <option value="Other" data-i18n="other">其他</option>
-                        </select>
-                    </div>
-                    <div class="form-group" id="providerGroup">
-                        <label for="providerPreset" data-i18n="provider">提供商 Provider</label>
-                        <select id="providerPreset" onchange="applyPreset()">
-                            <option value="__custom__" data-i18n="customProvider">自定义 Custom</option>
-                        </select>
-                    </div>
-                </div>
-                <div id="presetHint" class="preset-hint" style="color: #666; display: none; margin: -4px 0 12px;"></div>
-                <div class="form-grid">
-                    <div class="form-group">
-                        <label for="accountName" data-i18n="accountName">账号名称 *</label>
-                        <input type="text" id="accountName" required data-i18n-placeholder="accountNamePlaceholder" placeholder="例如: my-claude-account">
-                    </div>
-                    <div class="form-group">
-                        <label for="email" data-i18n="email">邮箱 (可选)</label>
-                        <input type="email" id="email" data-i18n-placeholder="emailPlaceholder" placeholder="user@example.com">
-                    </div>
-                    <div class="form-group">
-                        <label for="apiUrl" data-i18n="apiUrl">API URL (可选)</label>
-                        <input type="text" id="apiUrl" data-i18n-placeholder="apiUrlPlaceholder" placeholder="https://api.anthropic.com">
-                    </div>
-                    <div class="form-group">
-                        <label for="apiKey" data-i18n="apiKey">API Key *</label>
-                        <input type="text" id="apiKey" required data-i18n-placeholder="apiKeyPlaceholder" placeholder="sk-ant-api03-...">
-                    </div>
-                    <div class="form-group form-grid-full">
-                        <label for="description" data-i18n="description">描述 (可选)</label>
-                        <textarea id="description" data-i18n-placeholder="descriptionPlaceholder" placeholder="用于生产环境的主账号"></textarea>
-                    </div>
-                </div>
-                <!-- Wire API selection for Codex accounts -->
-                <div class="form-group" id="wireApiGroup" style="display: none;">
-                    <label for="wireApi">Wire API 模式</label>
-                    <select id="wireApi" onchange="toggleEnvKeyField()">
-                        <option value="chat">chat - HTTP Headers 认证 (OpenAI 兼容)</option>
-                        <option value="responses">responses - auth.json 认证 (requires_openai_auth)</option>
-                        <option value="env">env - 环境变量认证 (Environment Variable)</option>
+    <dialog id="accountModal" class="modal-content" aria-labelledby="modalTitle">
+        <div class="modal-header" id="modalTitle" data-i18n="addAccountTitle">添加账号</div>
+        <form id="accountForm" onsubmit="saveAccount(event)">
+            <div class="form-grid">
+                <div class="form-group">
+                    <label for="accountType" data-i18n="type">类型 *</label>
+                    <select id="accountType" required onchange="changeAccountType()">
+                        <option value="Claude">Claude Code (CC)</option>
+                        <option value="Codex">Codex CLI</option>
+                        <option value="CCR">CCR</option>
+                        <option value="Droids">Droids</option>
+                        <option value="Other" data-i18n="other">其他</option>
+                        <optgroup id="agentTypeOptions"></optgroup>
                     </select>
-                    <small style="color: #666; display: block; margin-top: 5px;">
-                        chat: API key 存储在 HTTP headers 中<br>
-                        responses: API key 存储在 ~/.codex/auth.json 中<br>
-                        env: API key 从环境变量中读取
-                    </small>
-                </div>
-                <!-- Environment variable name for env mode -->
-                <div class="form-group" id="envKeyGroup" style="display: none;">
-                    <label for="envKey">环境变量名称</label>
-                    <input type="text" id="envKey" placeholder="AIS_USER_API_KEY" pattern="[A-Z_][A-Z0-9_]*">
-                    <small style="color: #666; display: block; margin-top: 5px;">
-                        使用前需要执行: export YOUR_VAR_NAME="your-api-key"<br>
-                        变量名必须使用大写字母、数字和下划线
-                    </small>
                 </div>
                 <div class="form-group">
-                    <div class="advanced-toggle" onclick="toggleAdvancedSettings()">
-                        <span class="advanced-toggle-icon" id="advancedToggleIcon">▶</span>
-                        <span data-i18n="advancedSettings">高级配置</span>
+                    <label for="accountName" data-i18n="accountName">账号名称 *</label>
+                    <input id="accountName" required data-i18n-placeholder="accountNamePlaceholder" autocomplete="off">
+                </div>
+                <div id="launcherInfo" class="form-grid-full" role="status" hidden>
+                    <p id="launcherHint"></p>
+                    <p id="agentHint"></p>
+                </div>
+                <div class="form-group" id="providerGroup">
+                    <label for="providerPreset" data-i18n="provider">提供商</label>
+                    <select id="providerPreset" onchange="applyPreset()">
+                        <option value="__custom__" data-i18n="customProvider">自定义</option>
+                    </select>
+                </div>
+                <div class="form-group" id="authGroup">
+                    <label for="authMode" data-i18n="auth">认证方式</label>
+                    <select id="authMode">
+                        <option value="token">Bearer · ANTHROPIC_AUTH_TOKEN</option>
+                        <option value="apiKey">API Key · ANTHROPIC_API_KEY</option>
+                    </select>
+                </div>
+                <div class="form-group form-grid-full" id="claudeDefaultGroup" hidden>
+                    <label for="claudeDefault" data-i18n="simpleModel">模型</label>
+                    <input id="claudeDefault" data-i18n-placeholder="simpleModelPlaceholder">
+                </div>
+                <div class="form-group" id="simpleModelGroup" hidden>
+                    <label for="simpleModel" id="simpleModelLabel">模型</label>
+                    <input id="simpleModel" autocomplete="off">
+                </div>
+                <div class="form-group" id="wireApiGroup" hidden>
+                    <label for="wireApi" data-i18n="wire">Responses 认证</label>
+                    <select id="wireApi" onchange="toggleEnvKeyField()">
+                        <option value="responses" data-i18n="responses">自动注入密钥</option>
+                        <option value="env" data-i18n="customKey">自定义环境变量名</option>
+                    </select>
+                </div>
+                <div class="form-group form-grid-full" id="envKeyGroup" hidden>
+                    <label for="envKey" data-i18n="envName">密钥环境变量名</label>
+                    <input id="envKey" placeholder="AIS_USER_API_KEY" pattern="[A-Z_][A-Z0-9_]*">
+                </div>
+                <small class="form-grid-full" id="legacyChat" data-i18n="legacyChat" hidden></small>
+                <small class="form-grid-full" id="presetHint" hidden></small>
+                <div class="form-group form-grid-full" id="apiUrlGroup">
+                    <label for="apiUrl" data-i18n="apiUrl">Base URL</label>
+                    <input type="url" id="apiUrl" autocomplete="off">
+                    <small id="codexHint" data-i18n="codexHint" hidden></small>
+                </div>
+                <div class="form-group form-grid-full">
+                    <label for="apiKey" id="keyLabel">API Key *</label>
+                    <input type="password" id="apiKey" required autocomplete="new-password" spellcheck="false">
+                </div>
+            </div>
+            <details id="advancedContent">
+                <summary data-i18n="advancedSettings">高级配置与备注</summary>
+                <div class="form-grid">
+                    <div class="form-group">
+                        <label for="email" data-i18n="email">邮箱</label>
+                        <input type="email" id="email" data-i18n-placeholder="emailPlaceholder">
                     </div>
-                    <div class="advanced-content" id="advancedContent">
-                        <!-- Custom Environment Variables -->
-                        <div class="form-group">
-                            <div class="section-header-row">
-                                <label data-i18n="customEnv">自定义环境变量</label>
-                                <button type="button" class="btn btn-secondary btn-small" onclick="addEnvVar()" data-i18n="addVariable">+ 添加变量</button>
-                            </div>
-                            <div id="envVarsList"></div>
-                        </div>
-                        <!-- Model Configuration -->
-                        <div class="form-group">
-                            <div class="section-header-row">
-                                <label data-i18n="modelConfig">模型配置</label>
-                                <button id="addModelGroupBtn" type="button" class="btn btn-secondary btn-small" onclick="addModelGroupUI()" data-i18n="addModelGroup" style="display: none;">+ 添加模型组</button>
-                            </div>
-                            <!-- Simple model field for Codex/Droids -->
-                            <div id="simpleModelGroup" style="display: none;">
-                                <input type="text" id="simpleModel" data-i18n-placeholder="simpleModelPlaceholder" placeholder="例如: gpt-4, droids-model-v1">
-                            </div>
-                            <!-- CCR model fields -->
-                            <div id="ccrModelGroup" style="display: none;">
-                                <div style="margin-bottom: 10px;">
-                                    <label>Provider Name</label>
-                                    <input type="text" id="ccrProviderName" placeholder="例如: Local-new-api">
-                                </div>
-                                <div style="margin-bottom: 10px;">
-                                    <label>Default Model</label>
-                                    <input type="text" id="ccrDefaultModel" placeholder="例如: gemini-2.5-flash">
-                                </div>
-                                <div style="margin-bottom: 10px;">
-                                    <label>Background Model</label>
-                                    <input type="text" id="ccrBackgroundModel" placeholder="例如: gemini-2.5-flash">
-                                </div>
-                                <div style="margin-bottom: 10px;">
-                                    <label>Think Model</label>
-                                    <input type="text" id="ccrThinkModel" placeholder="例如: gemini-2.5-pro">
-                                </div>
-                            </div>
-                            <!-- Model groups for Claude -->
-                            <div id="claudeModelGroup" style="display: none;">
-                                <div id="modelGroupsList" style="margin-bottom: 10px;"></div>
-                            </div>
-                        </div>
+                    <div class="form-group">
+                        <label for="description" data-i18n="description">描述</label>
+                        <textarea rows="1" id="description" data-i18n-placeholder="descriptionPlaceholder"></textarea>
                     </div>
                 </div>
-                <div class="form-actions">
-                    <button type="submit" class="btn btn-primary" data-i18n="save">保存</button>
-                    <button type="button" class="btn btn-secondary" onclick="closeModal()" data-i18n="cancel">取消</button>
+                <!-- Custom Environment Variables -->
+                <div class="form-group" id="customEnvGroup">
+                    <div class="section-header-row">
+                        <label data-i18n="customEnv">自定义环境变量</label>
+                        <button type="button" class="btn btn-secondary btn-small" onclick="addEnvVar()" data-i18n="addVariable">+ 添加变量</button>
+                    </div>
+                    <div id="envVarsList"></div>
                 </div>
-            </form>
-        </div>
-    </div>
+                <div id="modelSection" class="form-group">
+                    <div class="section-header-row">
+                        <label data-i18n="modelConfig">模型配置</label>
+                        <button id="addModelGroupBtn" type="button" class="btn btn-secondary btn-small" onclick="addModelGroupUI()" data-i18n="addModelGroup">+ 添加模型组</button>
+                    </div>
+                    <!-- CCR model fields -->
+                    <div id="ccrModelGroup" hidden>
+                        <div style="margin-bottom: 10px;">
+                            <label>Provider Name</label>
+                            <input type="text" id="ccrProviderName" placeholder="例如: Local-new-api">
+                        </div>
+                        <div style="margin-bottom: 10px;">
+                            <label>Default Model</label>
+                            <input type="text" id="ccrDefaultModel" placeholder="例如: gemini-2.5-flash">
+                        </div>
+                        <div style="margin-bottom: 10px;">
+                            <label>Background Model</label>
+                            <input type="text" id="ccrBackgroundModel" placeholder="例如: gemini-2.5-flash">
+                        </div>
+                        <div style="margin-bottom: 10px;">
+                            <label>Think Model</label>
+                            <input type="text" id="ccrThinkModel" placeholder="例如: gemini-2.5-pro">
+                        </div>
+                    </div>
+                    <!-- Model groups for Claude -->
+                    <div id="claudeModelGroup" hidden>
+                        <div id="modelGroupsList" style="margin-bottom: 10px;"></div>
+                    </div>
+                </div>
+            </details>
+            <p id="formError" role="alert"></p>
+            <p id="boundHint" data-i18n="boundHint" hidden></p>
+            <div class="form-actions">
+                <button type="button" class="btn btn-secondary" onclick="closeModal()" data-i18n="cancel">取消</button>
+                <button type="submit" class="btn btn-secondary" id="saveOnly" data-i18n="save">保存</button>
+                <button type="submit" class="btn btn-primary" id="saveAndApply" data-i18n="saveUse">保存并使用</button>
+            </div>
+        </form>
+    </dialog>
+
+    <dialog id="importModal" class="modal-content" aria-labelledby="importTitle">
+        <h2 class="modal-header" id="importTitle" data-i18n="importTitle">导入账号</h2>
+        <form method="dialog">
+            <p id="importSummary"></p>
+            <ul id="importList" tabindex="0"></ul>
+            <label id="importOverwriteGroup">
+                <input type="checkbox" id="importOverwrite">
+                <span data-i18n="overwriteHint"></span>
+            </label>
+            <div class="form-actions">
+                <button class="btn btn-secondary" value="cancel" autofocus data-i18n="cancel">取消</button>
+                <button class="btn btn-primary" value="import" data-i18n="confirmImport">确认导入</button>
+            </div>
+        </form>
+    </dialog>
 
     <!-- Add/Edit MCP Server Modal -->
     <div id="mcpModal" class="modal">
@@ -2178,37 +1397,40 @@ class UIServer {
     </div>
 
     <!-- Add/Edit Env Var Modal -->
-    <div id="envModal" class="modal">
-        <div class="modal-content">
+    <dialog id="envModal" class="modal-content" aria-labelledby="envModalTitle">
             <div class="modal-header" id="envModalTitle" data-i18n="addEnvVarTitle">添加环境变量</div>
             <form id="envForm" onsubmit="saveEnvVar(event)">
                 <div class="form-group">
                     <label for="envLevel" data-i18n="envLevel">级别 *</label>
-                    <select id="envLevel" required onchange="updateEnvLevelOptions()">
+                    <select id="envLevel" required>
                         <option value="user" data-i18n="userLevel">用户级别 (所有项目)</option>
                         <option value="project" data-i18n="projectLevel">项目级别 (仅当前项目)</option>
                     </select>
                 </div>
                 <div class="form-group">
                     <label for="envModalKey" data-i18n="envKey">变量名 *</label>
-                    <input type="text" id="envModalKey" required data-i18n-placeholder="envKeyPlaceholder" placeholder="例如: MY_CUSTOM_VAR" pattern="^[A-Z_][A-Z0-9_]*$">
+                    <input type="text" id="envModalKey" required data-i18n-placeholder="envKeyPlaceholder" placeholder="例如: MY_CUSTOM_VAR" pattern="^[A-Z_][A-Z0-9_]*$" oninput="updateEnvValueType()">
                 </div>
                 <div class="form-group">
                     <label for="envValue" data-i18n="envValue">变量值 *</label>
-                    <input type="text" id="envValue" required data-i18n-placeholder="envValuePlaceholder" placeholder="变量值">
+                    <input type="text" id="envValue" required autocomplete="new-password" spellcheck="false" data-i18n-placeholder="envValuePlaceholder" placeholder="变量值" oninput="updateEnvValueType()">
                 </div>
+                <p id="envFormError" role="alert"></p>
                 <div class="form-actions">
                     <button type="submit" class="btn btn-primary" data-i18n="save">保存</button>
                     <button type="button" class="btn btn-secondary" onclick="closeEnvModal()" data-i18n="cancel">取消</button>
                 </div>
             </form>
-        </div>
-    </div>
+    </dialog>
 
     <style>
+        #envModal { max-width: 540px; }
+        #envFormError, #envLoadError { color: var(--danger); overflow-wrap: anywhere; }
+        #envTab .controls { display: flex; }
+
         .env-container {
             display: grid;
-            grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+            grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr));
             gap: 15px;
             padding: 10px 0;
         }
@@ -2229,6 +1451,8 @@ class UIServer {
             display: flex;
             justify-content: space-between;
             align-items: center;
+            flex-wrap: wrap;
+            gap: 10px;
             margin-bottom: 15px;
             padding-bottom: 10px;
             border-bottom: 1px solid var(--border-color);
@@ -2243,6 +1467,7 @@ class UIServer {
         .env-section-path {
             font-size: 0.85rem;
             color: var(--text-tertiary);
+            overflow-wrap: anywhere;
             margin-top: 5px;
         }
 
@@ -2267,14 +1492,13 @@ class UIServer {
         }
 
         .env-badge-effect {
-            background: rgba(34, 197, 94, 0.18);
-            color: #22c55e;
+            background: var(--tint);
+            color: var(--accent);
         }
 
         .env-badge-overridden {
-            background: rgba(128, 128, 128, 0.18);
-            color: var(--text-tertiary);
-            text-decoration: line-through;
+            background: var(--warning-bg);
+            color: var(--warning);
         }
 
         .env-badge {
@@ -2283,7 +1507,7 @@ class UIServer {
             border-radius: 4px;
             font-size: 0.75rem;
             font-weight: 500;
-            flex-shrink: 0;
+            max-width: 100%;
         }
 
         .env-badge-project {
@@ -2363,52 +1587,101 @@ class UIServer {
     </style>
 
     <script>
-        // Constants for wire API modes (injected from backend)
-        const WIRE_API_MODES = {
-            CHAT: '${WIRE_API_MODES.CHAT}',
-            RESPONSES: '${WIRE_API_MODES.RESPONSES}',
-            ENV: '${WIRE_API_MODES.ENV}'
-        };
-        const DEFAULT_WIRE_API = '${DEFAULT_WIRE_API}';
-
         // i18n translations
         const translations = {
             zh: {
+                project: "当前项目",
+                copy: "复制启动命令",
+                copied: "已复制启动命令",
+                copyUse: "复制切换命令",
+                copiedUse: "已复制切换命令",
+                launch: "在项目终端运行",
+                moreAgents: "+ 更多工具",
+                launcherGroup: "通过 AIS 启动",
+                launcherHint: "绑定后，需在项目终端运行 {command} 才能使用此账号。密钥仅在启动时传给子进程。",
+                launcherBound: "当前项目已绑定此账号。保存后，下次运行 {command} 时生效。",
+                launchAfterBinding: "绑定后启动",
+                enterSecret: "请输入密钥",
+                requiredModelPlaceholder: "服务商提供的模型 ID",
+                modelRequired: "请填写模型名称。",
+                typeLocked: "编辑时不能更改工具类型。请新增账号。",
+                confirmDeleteLauncher: "删除账号「{name}」？绑定此账号的项目需要重新选择账号。",
+                choose: "选择账号",
+                addShort: "添加账号",
+                missingAccount: "原账号已失效，请重新选择",
+                unbound: "未设置账号",
+                resetFilters: "清除筛选",
+                checkHint: "只检查主机连通性，不验证密钥",
+                check: "测连接",
+                checking: "检测中…",
+                available: "可连接",
+                unavailable: "未连接",
+                unstable: "不稳定",
+                use: "使用此账号",
+                reapply: "重新应用",
+                current: "当前项目",
+                legacyChat: "旧版 chat 将按 Responses 应用，请确认服务支持。",
+                auth: "认证方式",
+                modelGroups: "模型组",
+                emailLabel: "邮箱",
+                notes: "描述",
+                applied: "已应用",
+                savedOnly: "已保存，但应用失败",
+                applyFailed: "切换失败",
+                keepKey: "留空保留原密钥",
+                activeGroup: "已启用",
+                ccrRequired: "请填写 CCR 提供商和三个模型。",
+                duplicateGroup: "模型组名称重复。",
+                nameRequired: "请填写账号名称。",
+                keyRequired: "请填写密钥。",
+                duplicate: "账号已存在，请换个名称或编辑原账号。",
+                exportWarning: "导出的文件含明文密钥，请妥善保管。继续导出吗？",
+                grid: "网格视图",
+                list: "列表视图",
+                reload: "刷新项目和账号",
+                wire: "Responses 认证",
+                responses: "自动注入密钥",
+                customKey: "自定义环境变量名",
+                envName: "密钥环境变量名",
+                codexHint: "仅填域名会自动补 /v1。使用 ais codex 启动，密钥只注入子进程。",
+                saveUse: "保存并使用",
+                envShort: '环境变量',
+                invalidUrl: '请检查服务地址',
                 title: 'AIS 账号管理器',
                 subtitle: '管理你的 AI 账号配置',
-                themeLabel: '主题',
-                searchPlaceholder: '搜索账号...',
+                themeLabel: '深色',
+                searchPlaceholder: '搜索账号、#ID、工具、模型或地址…',
                 allTypes: '所有类型',
                 addAccount: '+ 添加账号',
                 exportAll: '导出全部',
                 import: '导入',
                 noAccounts: '还没有账号',
-                getStarted: '开始添加你的第一个账号吧',
+                getStarted: '添加后选择「保存并使用」，即可为当前项目配置对应工具。',
                 addAccountTitle: '添加账号',
                 editAccountTitle: '编辑账号',
                 accountName: '账号名称 *',
-                accountNamePlaceholder: '例如: my-claude-account',
+                accountNamePlaceholder: '例如 work',
                 type: '类型 *',
                 other: '其他',
                 apiKey: 'API Key *',
-                apiKeyPlaceholder: 'sk-ant-api03-...',
-                apiUrl: 'API URL (可选)',
+                apiKeyPlaceholder: 'sk-…',
+                apiUrl: 'Base URL（可选）',
                 apiUrlPlaceholder: 'https://api.anthropic.com',
                 email: '邮箱 (可选)',
                 emailPlaceholder: 'user@example.com',
                 description: '描述 (可选)',
                 descriptionPlaceholder: '用于生产环境的主账号',
-                advancedSettings: '高级配置',
+                advancedSettings: '高级配置与备注',
                 customEnv: '自定义环境变量',
                 addVariable: '+ 添加变量',
                 modelConfig: '模型配置',
                 simpleModel: '模型',
-                simpleModelPlaceholder: '例如: gpt-4, droids-model-v1',
+                simpleModelPlaceholder: '留空使用工具默认模型',
                 addModelGroup: '+ 添加模型组',
                 modelGroupName: '模型组名称',
                 setActive: '设为激活',
-                provider: '提供商 Provider',
-                customProvider: '自定义 Custom',
+                provider: '提供商预设',
+                customProvider: '自定义',
                 groupSpecialParams: '特殊参数 Special params (KEY=VALUE)',
                 addGroupParam: '+ 添加参数',
                 presetAppliedHint: '💡 已套用 {name} 预设,所有字段均可修改 — 只需填写 API Key',
@@ -2421,11 +1694,22 @@ class UIServer {
                 apiKeyLabel: 'API Key',
                 customEnvVars: '自定义环境变量',
                 modelConfigLabel: '模型配置',
-                confirmDelete: '确定要删除账号',
-                confirmOverwrite: '是否覆盖同名的现有账号?',
+                stale: '待重新应用',
+                stillStale: '项目配置仍与账号不一致，请运行 ais doctor 检查。',
+                boundHint: '当前项目已绑定此账号。建议选择「保存并使用」同步更新项目配置，也可按回车。',
+                saveOnly: '仅保存',
+                savedCurrent: '已保存，当前项目无需重新应用。',
+                savedStale: '已保存。请在当前项目中重新应用后再启动工具。',
+                confirmDelete: '删除账号「{name}」？已生成的项目文件和其中的密钥仍会保留。',
+                importTitle: '导入账号',
+                importPreview: '共 {count} 个账号，其中 {matches} 个与本地账号同名。',
+                existing: '同名',
+                overwriteHint: '覆盖同名账号及其密钥（默认跳过）',
+                confirmImport: '确认导入',
+                invalidImport: '请选择包含账号的 AIS 导出 JSON 文件。',
                 loadFailed: '加载账号失败',
                 saveFailed: '保存账号失败',
-                saveSuccess: '保存成功',
+                saveSuccess: '已保存。选择「使用此账号」即可应用到当前项目。',
                 deleteFailed: '删除账号失败',
                 deleteSuccess: '删除成功',
                 exportSuccess: '导出成功',
@@ -2463,7 +1747,7 @@ class UIServer {
                 testMcp: '测试连接',
                 mcpTestSuccess: 'MCP 服务器连接成功',
                 mcpTestFailed: 'MCP 服务器连接失败',
-                mcpSaveSuccess: 'MCP 服务器保存成功',
+                mcpSaveSuccess: 'MCP 服务器已保存。点击切换或重新应用以更新项目配置。',
                 mcpSaveFailed: 'MCP 服务器保存失败',
                 mcpDeleteSuccess: 'MCP 服务器删除成功',
                 mcpDeleteFailed: 'MCP 服务器删除失败',
@@ -2487,7 +1771,10 @@ class UIServer {
                 envKeyPlaceholder: '例如: MY_CUSTOM_VAR',
                 envValue: '变量值 *',
                 envValuePlaceholder: '变量值',
-                envSaveSuccess: '环境变量保存成功',
+                envSaveSuccess: '环境变量已保存。',
+                envLoadFailed: '读取环境变量失败',
+                envEmpty: '（空值）',
+                envOverriddenByEmpty: '被项目级空值覆盖',
                 envSaveFailed: '环境变量保存失败',
                 envDeleteSuccess: '环境变量删除成功',
                 envDeleteFailed: '环境变量删除失败',
@@ -2501,36 +1788,93 @@ class UIServer {
                 envLevelLabel: '级别'
             },
             en: {
+                project: "Project",
+                copy: "Copy launch command",
+                copied: "Launch command copied",
+                copyUse: "Copy switch command",
+                copiedUse: "Switch command copied",
+                launch: "Run in the project terminal",
+                moreAgents: "+ More tools",
+                launcherGroup: "Launch with AIS",
+                launcherHint: "After binding, run {command} in the project terminal to use this account. Only the launched process receives the key.",
+                launcherBound: "This project uses this account. Saved changes take effect the next time you run {command}.",
+                launchAfterBinding: "After binding",
+                enterSecret: "Enter your key",
+                requiredModelPlaceholder: "Model ID from your provider",
+                modelRequired: "Enter a model name.",
+                typeLocked: "Create a new account to use a different tool.",
+                confirmDeleteLauncher: "Delete “{name}”? Projects using this account will need a new selection.",
+                choose: "Choose account",
+                addShort: "Add account",
+                missingAccount: "Previous account missing",
+                unbound: "No account selected",
+                resetFilters: "Clear filters",
+                checkHint: "Checks host reachability only, not the API key",
+                check: "Test host",
+                checking: "Testing…",
+                available: "Reachable",
+                unavailable: "Unreachable",
+                unstable: "Unstable",
+                use: "Use here",
+                reapply: "Reapply",
+                current: "In use",
+                legacyChat: "Legacy chat will use Responses. Check provider support.",
+                auth: 'Auth',
+                modelGroups: 'Groups',
+                emailLabel: "Email",
+                notes: "Notes",
+                applied: "Applied",
+                savedOnly: "Saved, but could not apply",
+                applyFailed: "Switch failed",
+                keepKey: "Leave blank to keep the current key",
+                activeGroup: "Active",
+                ccrRequired: "Enter the CCR provider and all three models.",
+                duplicateGroup: "Duplicate model group name.",
+                nameRequired: "Enter an account name.",
+                keyRequired: "Enter an API key.",
+                duplicate: "Name already exists. Edit that account or use another name.",
+                exportWarning: "The exported file contains plaintext keys. Continue?",
+                grid: "Grid view",
+                list: "List view",
+                reload: "Refresh project and accounts",
+                wire: "Responses authentication",
+                responses: "Automatic API key injection",
+                customKey: "Custom environment variable name",
+                envName: "API key environment variable",
+                codexHint: "A bare host gets /v1. Run ais codex to inject the key into the child process.",
+                saveUse: "Save and use",
+                envShort: 'Env vars',
+                invalidUrl: 'Check service URL',
                 title: 'AIS Account Manager',
                 subtitle: 'Manage your AI account configurations',
-                themeLabel: 'Theme',
-                searchPlaceholder: 'Search accounts...',
+                themeLabel: 'Dark',
+                searchPlaceholder: 'Search name, #ID, tool, model or URL…',
                 allTypes: 'All Types',
                 addAccount: '+ Add Account',
                 exportAll: 'Export All',
                 import: 'Import',
                 noAccounts: 'No accounts yet',
-                getStarted: 'Get started by adding your first account',
+                getStarted: 'Select Save and use to set up a tool in this project.',
                 addAccountTitle: 'Add Account',
                 editAccountTitle: 'Edit Account',
                 accountName: 'Account Name *',
-                accountNamePlaceholder: 'e.g., my-claude-account',
+                accountNamePlaceholder: 'e.g. work',
                 type: 'Type *',
                 other: 'Other',
                 apiKey: 'API Key *',
-                apiKeyPlaceholder: 'sk-ant-api03-...',
-                apiUrl: 'API URL (optional)',
+                apiKeyPlaceholder: 'sk-…',
+                apiUrl: 'Base URL (optional)',
                 apiUrlPlaceholder: 'https://api.anthropic.com',
                 email: 'Email (optional)',
                 emailPlaceholder: 'user@example.com',
                 description: 'Description (optional)',
                 descriptionPlaceholder: 'Main account for production environment',
-                advancedSettings: 'Advanced Configuration',
+                advancedSettings: 'Advanced settings and notes',
                 customEnv: 'Custom Environment Variables',
                 addVariable: '+ Add Variable',
                 modelConfig: 'Model Configuration',
                 simpleModel: 'Model',
-                simpleModelPlaceholder: 'e.g., gpt-4, droids-model-v1',
+                simpleModelPlaceholder: 'Default model if blank',
                 addModelGroup: '+ Add Model Group',
                 modelGroupName: 'Model Group Name',
                 setActive: 'Set Active',
@@ -2548,11 +1892,22 @@ class UIServer {
                 apiKeyLabel: 'API Key',
                 customEnvVars: 'Custom Env Vars',
                 modelConfigLabel: 'Model Config',
-                confirmDelete: 'Are you sure you want to delete account',
-                confirmOverwrite: 'Overwrite existing accounts with same names?',
+                stale: 'Needs reapplying',
+                stillStale: 'The project still differs from this account. Run ais doctor to check.',
+                boundHint: 'This project uses this account. Choose Save and use or press Enter to update the project as well.',
+                saveOnly: 'Save only',
+                savedCurrent: 'Saved. No need to reapply in this project.',
+                savedStale: 'Saved. Reapply in this project before launching the tool.',
+                confirmDelete: 'Delete “{name}”? Generated project files and any keys in them will remain.',
+                importTitle: 'Import accounts',
+                importPreview: 'Accounts in file · {count}. Matching local names · {matches}.',
+                existing: 'Existing',
+                overwriteHint: 'Replace matching accounts and their keys (skipped by default)',
+                confirmImport: 'Import accounts',
+                invalidImport: 'Select a JSON file exported by AIS containing at least one account.',
                 loadFailed: 'Failed to load accounts',
                 saveFailed: 'Failed to save account',
-                saveSuccess: 'Account saved successfully',
+                saveSuccess: 'Saved. Choose “Use here” to apply it to this project.',
                 deleteFailed: 'Failed to delete account',
                 deleteSuccess: 'Account deleted successfully',
                 exportSuccess: 'Accounts exported successfully',
@@ -2615,6 +1970,9 @@ class UIServer {
                 envValue: 'Variable Value *',
                 envValuePlaceholder: 'Variable value',
                 envSaveSuccess: 'Environment variable saved successfully',
+                envLoadFailed: 'Failed to load environment variables',
+                envEmpty: '(empty)',
+                envOverriddenByEmpty: 'Overridden by an empty project value',
                 envSaveFailed: 'Failed to save environment variable',
                 envDeleteSuccess: 'Environment variable deleted successfully',
                 envDeleteFailed: 'Failed to delete environment variable',
@@ -2651,7 +2009,7 @@ class UIServer {
             });
             (Array.isArray(children) ? children : [children]).forEach(c => {
                 if (c == null) return;
-                node.appendChild(typeof c === 'string' ? document.createTextNode(c) : c);
+                node.append(c);
             });
             return node;
         }
@@ -2678,7 +2036,7 @@ class UIServer {
             });
             // Special params (group-level env) section
             fieldsDiv.appendChild(el('div', { className: 'group-env-section', style: 'margin-top:8px;border-top:1px dashed #ccc;padding-top:8px;' }, [
-                el('label', { style: 'font-size:12px;color:#666;' }, [t('groupSpecialParams')]),
+                el('label', { style: 'font-size:12px;' }, [t('groupSpecialParams')]),
                 el('div', { id: 'groupEnvList' + groupId }),
                 el('button', { type: 'button', className: 'btn btn-secondary btn-small', onClick: () => addGroupEnvVarUI(groupId) }, [t('addGroupParam')]),
             ]));
@@ -2687,11 +2045,11 @@ class UIServer {
 
             return el('div', { className: 'model-group-item', id: 'modelGroup' + groupId }, [
                 el('input', { type: 'hidden', id: 'groupName' + groupId, value: groupName }),
-                el('div', { className: 'model-group-header', onClick: () => toggleAllModelGroups() }, [
-                    el('span', { className: 'mg-chevron' }, ['▶']),
-                    el('div', { className: 'model-group-name' }, [
+                el('div', { className: 'model-group-header' }, [
+                    el('button', { type: 'button', className: 'model-group-name', onClick: () => byId('modelGroup' + groupId).classList.toggle('expanded') }, [
+                        el('span', { className: 'mg-chevron' }, ['▶']),
                         document.createTextNode(headerLabel + ' '),
-                        el('span', { className: 'active-badge', id: 'activeBadge' + groupId, style: 'display:' + (isActive ? 'inline-block' : 'none') }, ['Active']),
+                        el('span', { className: 'active-badge', id: 'activeBadge' + groupId, style: 'display:' + (isActive ? 'inline-block' : 'none') }, [t('activeGroup')]),
                     ]),
                     el('div', { className: 'model-group-actions' }, [
                         el('button', { type: 'button', id: 'setActiveBtn' + groupId, className: 'btn btn-secondary btn-small', style: isActive ? 'display:none;' : '', onClick: (e) => { e.stopPropagation(); setActiveModelGroup(groupId); } }, [t('setActive')]),
@@ -2724,6 +2082,7 @@ class UIServer {
             if (tabName === 'accounts') {
                 document.getElementById('accountsTab').classList.add('active');
                 document.getElementById('accountsTabBtn').classList.add('active');
+                loadAccounts();
             } else if (tabName === 'mcp') {
                 document.getElementById('mcpTab').classList.add('active');
                 document.getElementById('mcpTabBtn').classList.add('active');
@@ -2776,7 +2135,7 @@ class UIServer {
         function t(key, params = {}) {
             let text = translations[currentLang][key] || key;
             Object.keys(params).forEach(param => {
-                text = text.replace(\`{\${param}}\`, params[param]);
+                text = text.replace('{' + param + '}', () => params[param]);
             });
             return text;
         }
@@ -2792,12 +2151,24 @@ class UIServer {
                 el.placeholder = t(key);
             });
 
+            document.documentElement.lang = currentLang === 'zh' ? 'zh-CN' : 'en';
+            document.title = t('title');
+            initAgentOptions();
+            for (const [id, key] of Object.entries({
+                themeToggle: 'themeLabel', gridViewBtn: 'grid', listViewBtn: 'list',
+                searchInput: 'searchPlaceholder', typeFilter: 'allTypes', refresh: 'reload', addAgent: 'moreAgents'
+            })) {
+                const node = document.getElementById(id);
+                node.setAttribute('aria-label', t(key));
+                node.title = t(key);
+            }
             // Update language toggle button
             const langBtn = document.getElementById('langToggle');
             langBtn.textContent = currentLang === 'zh' ? 'English' : '中文';
 
             // Re-render accounts to update labels
-            renderAccounts();
+            renderAccounts({ updateProject: true });
+            if (document.getElementById('envTab').classList.contains('active')) renderEnvVars();
         }
 
         function toggleLanguage() {
@@ -2848,6 +2219,9 @@ class UIServer {
             renderMcpServers();
         }
 
+        const agentMetadata = ${JSON.stringify(require('./agents').publicAgents()).replace(/</g, '\\u003c')};
+        ${fs.readFileSync(path.join(__dirname, 'ui', 'accounts.js'), 'utf8')}
+
         // Initialize
         initTheme();
         updateLanguage();
@@ -2875,774 +2249,12 @@ class UIServer {
 
         initViews();
 
-        async function loadAccounts() {
-            try {
-                const response = await fetch('/api/accounts');
-                accounts = await response.json();
-                renderAccounts();
-            } catch (error) {
-                showToast(t('loadFailed'), 'error');
-            }
-        }
-
-        function renderAccounts() {
-            const container = document.getElementById('accountsContainer');
-            const emptyState = document.getElementById('emptyState');
-            const searchTerm = document.getElementById('searchInput').value.toLowerCase();
-            const typeFilter = document.getElementById('typeFilter').value;
-
-            const filteredAccounts = Object.entries(accounts).filter(([name, data]) => {
-                // Search filter
-                const matchesSearch = name.toLowerCase().includes(searchTerm) ||
-                       (data.email && data.email.toLowerCase().includes(searchTerm)) ||
-                       (data.type && data.type.toLowerCase().includes(searchTerm));
-
-                // Type filter
-                const matchesType = !typeFilter || data.type === typeFilter;
-
-                return matchesSearch && matchesType;
-            });
-
-            if (filteredAccounts.length === 0) {
-                container.innerHTML = '';
-                // Check if it's truly empty or just filtered
-                const hasAccounts = Object.keys(accounts).length > 0;
-                const isFiltered = searchTerm || typeFilter;
-
-                if (hasAccounts && isFiltered) {
-                    // Show "no results" message
-                    container.innerHTML = \`
-                        <div class="empty-state">
-                            <h2>\${t('noResults')}</h2>
-                            <p>\${t('tryDifferentSearch')}</p>
-                        </div>
-                    \`;
-                    emptyState.classList.add('hidden');
-                } else {
-                    // Show "no accounts" message
-                    emptyState.classList.remove('hidden');
-                }
-                return;
-            }
-
-            emptyState.classList.add('hidden');
-
-            if (currentView === 'list') {
-                // List view
-                container.innerHTML = filteredAccounts.map(([name, data]) => {
-                    const typeClass = data.type ? \`type-\${data.type.toLowerCase()}\` : 'type-other';
-                    return \`
-                    <div class="account-list-item \${typeClass}">
-                        <div class="account-list-left">
-                            <div class="account-list-info">
-                                <div class="account-list-name">\${name}</div>
-                                <div class="account-list-details">
-                                    <span class="account-type \${typeClass}">\${data.type || 'N/A'}</span>
-                                    <span>\${t('apiKeyLabel')}: \${maskApiKey(data.apiKey)}</span>
-                                    \${data.email ? \`<span>\${data.email}</span>\` : ''}
-                                    \${data.apiUrl ? \`<span>\${data.apiUrl}</span>\` : ''}
-                                </div>
-                            </div>
-                        </div>
-                        <div class="account-list-right">
-                            <span class="account-status \${data.lastCheck ? data.lastCheck.status : 'unknown'}" id="status_\${name}" title="\${data.lastCheck ? (data.lastCheck.status === 'available' ? '可用' : data.lastCheck.status === 'unstable' ? '不稳定' : '不可用') : '未检查'}"></span>
-                            <button class="btn btn-secondary btn-small" onclick="checkAccount('\${name}')" id="checkBtn_\${name}">状态检查</button>
-                            <button class="btn btn-secondary btn-small" onclick="editAccount('\${name}')">\${t('edit')}</button>
-                            <button class="btn btn-danger btn-small" onclick="deleteAccount('\${name}')">\${t('delete')}</button>
-                        </div>
-                    </div>
-                \`;
-                }).join('');
-            } else {
-                // Grid view (original)
-                container.innerHTML = filteredAccounts.map(([name, data]) => {
-                const typeClass = data.type ? \`type-\${data.type.toLowerCase()}\` : 'type-other';
-                return \`
-                <div class="account-card \${typeClass}">
-                    <div class="account-content">
-                        <div class="account-header">
-                            <div class="account-name-wrapper">
-                                <div class="account-name">\${name}</div>
-                                <span class="account-type \${typeClass}">\${data.type || 'N/A'}</span>
-                            </div>
-                            <div class="account-status-wrapper">
-                                <span class="account-status \${data.lastCheck ? data.lastCheck.status : 'unknown'}" id="status_\${name}" title="\${data.lastCheck ? (data.lastCheck.status === 'available' ? '可用' : data.lastCheck.status === 'unstable' ? '不稳定' : '不可用') : '未检查'}"></span>
-                                <button class="btn btn-secondary btn-small" onclick="checkAccount('\${name}')" id="checkBtn_\${name}">状态检查</button>
-                            </div>
-                        </div>
-                        <div class="account-info">
-                            <div class="info-label">\${t('apiKeyLabel')}</div>
-                            <div class="info-value">\${maskApiKey(data.apiKey)}</div>
-                        </div>
-                        \${data.apiUrl ? \`
-                        <div class="account-info">
-                            <div class="info-label">\${t('apiUrl').replace(' (可选)', '').replace(' (optional)', '')}</div>
-                            <div class="info-value">\${data.apiUrl}</div>
-                        </div>
-                        \` : ''}
-                        \${data.email ? \`
-                        <div class="account-info">
-                            <div class="info-label">\${t('email').replace(' (可选)', '').replace(' (optional)', '')}</div>
-                            <div class="info-value">\${data.email}</div>
-                        </div>
-                        \` : ''}
-                        \${data.description ? \`
-                        <div class="account-info">
-                            <div class="info-label">\${t('description').replace(' (可选)', '').replace(' (optional)', '')}</div>
-                            <div class="info-value">\${data.description}</div>
-                        </div>
-                        \` : ''}
-                        \${data.customEnv && Object.keys(data.customEnv).length > 0 ? \`
-                        <div class="account-info">
-                            <div class="info-label">\${t('customEnvVars')}</div>
-                            <div class="info-value">\${Object.keys(data.customEnv).join(', ')}</div>
-                        </div>
-                        \` : ''}
-                        \${data.type === 'Claude' && data.modelGroups && Object.keys(data.modelGroups).length > 0 ? \`
-                        <div class="account-info">
-                            <div class="info-label">Model Groups</div>
-                            <div class="info-value">\${Object.keys(data.modelGroups).join(', ')} \${data.activeModelGroup ? '(active: ' + data.activeModelGroup + ')' : ''}</div>
-                        </div>
-                        \` : ''}
-                        \${(data.type === 'Codex' || data.type === 'Droids') && data.model ? \`
-                        <div class="account-info">
-                            <div class="info-label">Model</div>
-                            <div class="info-value">\${data.model}</div>
-                        </div>
-                        \` : ''}
-                        \${data.type === 'Codex' ? \`
-                        <div class="account-info">
-                            <div class="info-label">Wire API</div>
-                            <div class="info-value">\${data.wireApi || (DEFAULT_WIRE_API + ' (default)')}</div>
-                        </div>
-                        \${data.wireApi === 'env' && data.envKey ? \`
-                        <div class="account-info">
-                            <div class="info-label">环境变量名称</div>
-                            <div class="info-value">\${data.envKey}</div>
-                        </div>
-                        <div class="account-info" style="background: #fff3cd; padding: 8px; border-radius: 4px; margin-top: 5px;">
-                            <div class="info-label" style="color: #856404;">使用提示</div>
-                            <div class="info-value" style="color: #856404; font-family: monospace; font-size: 12px;">
-                                export \${data.envKey}="your-api-key"
-                            </div>
-                        </div>
-                        \` : ''}
-                        \` : ''}
-                        \${data.type === 'CCR' && data.ccrConfig ? \`
-                        <div class="account-info">
-                            <div class="info-label">CCR Provider</div>
-                            <div class="info-value">\${data.ccrConfig.providerName}</div>
-                        </div>
-                        <div class="account-info">
-                            <div class="info-label">Models</div>
-                            <div class="info-value">default: \${data.ccrConfig.defaultModel}, background: \${data.ccrConfig.backgroundModel}, think: \${data.ccrConfig.thinkModel}</div>
-                        </div>
-                        \` : ''}
-                    </div>
-                    <div class="account-actions">
-                        <button class="btn btn-secondary btn-small" onclick="editAccount('\${name}')">\${t('edit')}</button>
-                        <button class="btn btn-danger btn-small" onclick="deleteAccount('\${name}')">\${t('delete')}</button>
-                    </div>
-                </div>
-            \`;
-                }).join('');
-            }
-        }
-
-        function maskApiKey(key) {
-            if (!key || key.length < 8) return '****';
-            return key.substring(0, 4) + '****' + key.substring(key.length - 4);
-        }
-
-        function toggleEnvKeyField() {
-            const wireApi = document.getElementById('wireApi').value;
-            const envKeyGroup = document.getElementById('envKeyGroup');
-
-            if (envKeyGroup) {
-                envKeyGroup.style.display = wireApi === 'env' ? 'block' : 'none';
-            }
-        }
-
-        function toggleModelFields() {
-            const accountType = document.getElementById('accountType').value;
-            const simpleModelGroup = document.getElementById('simpleModelGroup');
-            const claudeModelGroup = document.getElementById('claudeModelGroup');
-            const ccrModelGroup = document.getElementById('ccrModelGroup');
-            const wireApiGroup = document.getElementById('wireApiGroup');
-
-            // Show/hide wire_api field for Codex accounts
-            if (wireApiGroup) {
-                wireApiGroup.style.display = accountType === 'Codex' ? 'block' : 'none';
-                // Also toggle envKey field if Codex is selected
-                if (accountType === 'Codex') {
-                    toggleEnvKeyField();
-                } else {
-                    // Hide envKey field for non-Codex accounts
-                    const envKeyGroup = document.getElementById('envKeyGroup');
-                    if (envKeyGroup) {
-                        envKeyGroup.style.display = 'none';
-                    }
-                }
-            }
-
-            if (accountType === 'Codex' || accountType === 'Droids') {
-                simpleModelGroup.style.display = 'block';
-                claudeModelGroup.style.display = 'none';
-                if (ccrModelGroup) ccrModelGroup.style.display = 'none';
-            } else if (accountType === 'CCR') {
-                simpleModelGroup.style.display = 'none';
-                claudeModelGroup.style.display = 'none';
-                if (ccrModelGroup) ccrModelGroup.style.display = 'block';
-            } else {
-                simpleModelGroup.style.display = 'none';
-                claudeModelGroup.style.display = 'block';
-                if (ccrModelGroup) ccrModelGroup.style.display = 'none';
-            }
-
-            // Provider presets only apply to Claude; hide + reset otherwise
-            const providerGroup = document.getElementById('providerGroup');
-            if (providerGroup) {
-                if (accountType === 'Claude') {
-                    providerGroup.style.display = '';
-                } else {
-                    providerGroup.style.display = 'none';
-                    resetPresetUI();
-                }
-            }
-            // "+ add model group" button only for Claude
-            const addModelGroupBtn = document.getElementById('addModelGroupBtn');
-            if (addModelGroupBtn) addModelGroupBtn.style.display = (accountType === 'Claude') ? '' : 'none';
-        }
-
-        async function showAddModal() {
-            editingAccount = null;
-            document.getElementById('modalTitle').textContent = t('addAccountTitle');
-            document.getElementById('accountForm').reset();
-            document.getElementById('accountName').disabled = false;
-            document.getElementById('envVarsList').innerHTML = '';
-            envVarCount = 0;
-            // Clear model groups
-            document.getElementById('modelGroupsList').innerHTML = '';
-            modelGroupCount = 0;
-            activeModelGroup = null;
-            // Clear simple model
-            document.getElementById('simpleModel').value = '';
-            // Collapse advanced settings
-            document.getElementById('advancedContent').classList.remove('expanded');
-            document.getElementById('advancedToggleIcon').classList.remove('expanded');
-            // Toggle model fields based on default type (Claude)
-            toggleModelFields();
-            await loadProviderPresets();
-            document.getElementById('providerPreset').value = '__custom__';
-            document.getElementById('presetHint').style.display = 'none';
-            document.getElementById('accountType').disabled = false;
-            setTimeout(() => document.getElementById('apiKey').focus(), 50);
-            document.getElementById('accountModal').classList.add('active');
-        }
-
-        function editAccount(name) {
-            editingAccount = name;
-            resetPresetUI();
-            const account = accounts[name];
-
-            document.getElementById('modalTitle').textContent = t('editAccountTitle');
-            document.getElementById('accountName').value = name;
-            document.getElementById('accountName').disabled = true;
-            document.getElementById('accountType').value = account.type || 'Claude';
-            document.getElementById('apiKey').value = account.apiKey;
-            document.getElementById('apiUrl').value = account.apiUrl || '';
-            document.getElementById('email').value = account.email || '';
-            document.getElementById('description').value = account.description || '';
-
-            // Load custom env vars
-            document.getElementById('envVarsList').innerHTML = '';
-            envVarCount = 0;
-            if (account.customEnv) {
-                Object.entries(account.customEnv).forEach(([key, value]) => {
-                    addEnvVar(key, value);
-                });
-            }
-
-            // Toggle model fields based on account type
-            toggleModelFields();
-
-            // Load model configuration based on account type
-            if (account.type === 'Codex' || account.type === 'Droids') {
-                // Load simple model field
-                document.getElementById('simpleModel').value = account.model || '';
-
-                // Load wire_api for Codex accounts
-                if (account.type === 'Codex') {
-                    document.getElementById('wireApi').value = account.wireApi || DEFAULT_WIRE_API;
-                    // Load envKey for env mode
-                    if (account.envKey) {
-                        document.getElementById('envKey').value = account.envKey;
-                    }
-                    // Show/hide envKey field based on wireApi mode
-                    toggleEnvKeyField();
-                }
-
-                // Clear model groups and CCR config
-                document.getElementById('modelGroupsList').innerHTML = '';
-                modelGroupCount = 0;
-                activeModelGroup = null;
-                document.getElementById('ccrProviderName').value = '';
-                document.getElementById('ccrDefaultModel').value = '';
-                document.getElementById('ccrBackgroundModel').value = '';
-                document.getElementById('ccrThinkModel').value = '';
-            } else if (account.type === 'CCR') {
-                // Load CCR config
-                if (account.ccrConfig) {
-                    document.getElementById('ccrProviderName').value = account.ccrConfig.providerName || '';
-                    document.getElementById('ccrDefaultModel').value = account.ccrConfig.defaultModel || '';
-                    document.getElementById('ccrBackgroundModel').value = account.ccrConfig.backgroundModel || '';
-                    document.getElementById('ccrThinkModel').value = account.ccrConfig.thinkModel || '';
-                }
-                // Clear simple model and model groups
-                document.getElementById('simpleModel').value = '';
-                document.getElementById('modelGroupsList').innerHTML = '';
-                modelGroupCount = 0;
-                activeModelGroup = null;
-            } else {
-                // Load model groups for Claude
-                document.getElementById('modelGroupsList').innerHTML = '';
-                modelGroupCount = 0;
-                activeModelGroup = null;
-                // Clear simple model
-                document.getElementById('simpleModel').value = '';
-
-                const hasModelGroups = account.modelGroups && Object.keys(account.modelGroups).length > 0;
-                if (hasModelGroups) {
-                Object.entries(account.modelGroups).forEach(([groupName, groupConfig]) => {
-                    const groupId = modelGroupCount++;
-                    const isActive = account.activeModelGroup === groupName;
-
-                    if (isActive) {
-                        activeModelGroup = groupId;
-                    }
-
-                    const container = document.getElementById('modelGroupsList');
-                    const div = buildModelGroupItem(groupId, groupName, groupConfig, isActive);
-                    container.appendChild(div);
-                    // Render existing special params for this group
-                    Object.keys(groupConfig)
-                        .filter(k => !MODEL_KEY_NAMES.includes(k))
-                        .forEach(k => addGroupEnvVarUI(groupId, k, groupConfig[k]));
-                });
-
-                    // Expand advanced settings if model groups exist
-                    document.getElementById('advancedContent').classList.add('expanded');
-                    document.getElementById('advancedToggleIcon').classList.add('expanded');
-                } else {
-                    // Collapse advanced settings if no model groups
-                    document.getElementById('advancedContent').classList.remove('expanded');
-                    document.getElementById('advancedToggleIcon').classList.remove('expanded');
-                }
-            }
-
-            document.getElementById('accountModal').classList.add('active');
-        }
-
-        function closeModal() {
-            resetPresetUI();
-            document.getElementById('accountModal').classList.remove('active');
-        }
-
-        function addEnvVar(key = '', value = '') {
-            const id = envVarCount++;
-            const container = document.getElementById('envVarsList');
-            const div = document.createElement('div');
-            div.className = 'env-var-item';
-            div.id = \`envVar\${id}\`;
-            div.innerHTML = \`
-                <input type="text" placeholder="KEY" value="\${key}" id="envKey\${id}">
-                <input type="text" placeholder="VALUE" value="\${value}" id="envValue\${id}">
-                <button type="button" class="btn btn-danger btn-small" onclick="removeEnvVar(\${id})">×</button>
-            \`;
-            container.appendChild(div);
-        }
-
-        function addGroupEnvVarUI(groupId, key, value) {
-            const list = document.getElementById('groupEnvList' + groupId);
-            if (!list) return;
-            const row = el('div', { className: 'group-env-item', style: 'display:flex;gap:6px;margin-top:4px;' }, [
-                el('input', { type: 'text', className: 'group-env-key', placeholder: 'KEY', value: key || '' }),
-                el('input', { type: 'text', className: 'group-env-value', placeholder: 'VALUE', value: value || '' }),
-            ]);
-            const removeBtn = el('button', { type: 'button', className: 'btn btn-danger btn-small' }, ['×']);
-            removeBtn.addEventListener('click', () => row.remove());
-            row.appendChild(removeBtn);
-            list.appendChild(row);
-        }
-
-        function removeEnvVar(id) {
-            document.getElementById(\`envVar\${id}\`).remove();
-        }
-
-        function toggleAdvancedSettings() {
-            const content = document.getElementById('advancedContent');
-            const icon = document.getElementById('advancedToggleIcon');
-
-            if (content.classList.contains('expanded')) {
-                content.classList.remove('expanded');
-                icon.classList.remove('expanded');
-            } else {
-                content.classList.add('expanded');
-                icon.classList.add('expanded');
-            }
-        }
-
-        let PRESETS_CACHE = [];
-        async function loadProviderPresets() {
-            const sel = document.getElementById('providerPreset');
-            if (PRESETS_CACHE.length === 0) {
-                try {
-                    const r = await fetch('/api/presets');
-                    if (!r.ok) throw new Error('presets fetch failed');
-                    PRESETS_CACHE = await r.json();
-                } catch (e) { PRESETS_CACHE = []; }
-                PRESETS_CACHE.forEach(p => {
-                    const opt = document.createElement('option');
-                    opt.value = p.key;
-                    opt.textContent = p.name; // safe
-                    sel.appendChild(opt);
-                });
-            }
-        }
-
-        function applyPreset() {
-            const key = document.getElementById('providerPreset').value;
-            const hint = document.getElementById('presetHint');
-            if (key === '__custom__') {
-                hint.style.display = 'none';
-                document.getElementById('accountType').disabled = false;
-                return;
-            }
-            const preset = PRESETS_CACHE.find(p => p.key === key);
-            if (!preset) return;
-
-            const typeSel = document.getElementById('accountType');
-            typeSel.value = 'Claude';
-            typeSel.disabled = true;
-            toggleModelFields();
-
-            document.getElementById('apiUrl').value = preset.apiUrl;
-            if (preset.description) document.getElementById('description').value = preset.description;
-            const nameEl = document.getElementById('accountName');
-            if (!nameEl.value || PRESETS_CACHE.some(p => p.key === nameEl.value)) nameEl.value = preset.key;
-
-            const envList = document.getElementById('envVarsList');
-            envList.innerHTML = '';
-            envVarCount = 0;
-            Object.entries(preset.customEnv || {}).forEach(([k, v]) => addEnvVar(k, v));
-
-            const mgList = document.getElementById('modelGroupsList');
-            mgList.innerHTML = '';
-            modelGroupCount = 0;
-            activeModelGroup = null;
-            ['latest', 'balanced'].forEach(gk => {
-                const def = preset.modelGroups[gk];
-                if (!def) return;
-                const id = addModelGroupUI(gk, def.config || {}, def.label);
-                if (gk === (preset.defaultActiveGroup || 'latest') && id != null) setActiveModelGroup(id);
-            });
-            document.getElementById('advancedContent').classList.add('expanded');
-            document.getElementById('advancedToggleIcon').classList.add('expanded');
-
-            hint.style.display = 'block';
-            hint.textContent = t('presetAppliedHint').replace('{name}', preset.name);
-        }
-
-        function resetPresetUI() {
-            const sel = document.getElementById('providerPreset');
-            if (sel) sel.value = '__custom__';
-            const hintEl = document.getElementById('presetHint');
-            if (hintEl) hintEl.style.display = 'none';
-            const typeEl = document.getElementById('accountType');
-            if (typeEl) typeEl.disabled = false;
-        }
-
-        function addModelGroupUI(groupNameArg, configArg, displayLabelArg) {
-            const groupName = groupNameArg != null ? groupNameArg : prompt(t('modelGroupName') + ':');
-            if (!groupName || !groupName.trim()) return null;
-
-            const groupId = modelGroupCount++;
-            const container = document.getElementById('modelGroupsList');
-            const isFirst = container.children.length === 0;
-            if (isFirst) activeModelGroup = groupId;
-
-            const cfg = configArg || {};
-            const div = buildModelGroupItem(groupId, groupName, cfg, isFirst, displayLabelArg);
-            container.appendChild(div);
-
-            // Render group-level (special) env rows preset in cfg
-            Object.keys(cfg)
-                .filter(k => !MODEL_KEY_NAMES.includes(k))
-                .forEach(k => addGroupEnvVarUI(groupId, k, cfg[k]));
-
-            return groupId;
-        }
-
-        function removeModelGroupUI(id) {
-            const element = document.getElementById(\`modelGroup\${id}\`);
-            if (element) {
-                element.remove();
-
-                // If this was the active group, set the first remaining group as active
-                if (activeModelGroup === id) {
-                    const container = document.getElementById('modelGroupsList');
-                    const remaining = container.children;
-                    if (remaining.length > 0) {
-                        const firstGroupId = parseInt(remaining[0].id.replace('modelGroup', ''));
-                        setActiveModelGroup(firstGroupId);
-                    } else {
-                        activeModelGroup = null;
-                    }
-                }
-            }
-        }
-
-        function toggleAllModelGroups() {
-            const items = document.querySelectorAll('#modelGroupsList .model-group-item');
-            if (items.length === 0) return;
-            const expand = !items[0].classList.contains('expanded');
-            items.forEach(it => it.classList.toggle('expanded', expand));
-        }
-
-        function setActiveModelGroup(id) {
-            // Hide all active badges, then show the active one
-            document.querySelectorAll('[id^="activeBadge"]').forEach(badge => {
-                badge.style.display = 'none';
-            });
-            const badge = document.getElementById(\`activeBadge\${id}\`);
-            if (badge) badge.style.display = 'inline-block';
-            activeModelGroup = id;
-
-            // Show all "set active" buttons, then hide the active group's
-            document.querySelectorAll('[id^="setActiveBtn"]').forEach(btn => {
-                btn.style.display = '';
-            });
-            const activeBtn = document.getElementById(\`setActiveBtn\${id}\`);
-            if (activeBtn) activeBtn.style.display = 'none';
-        }
-
-        async function saveAccount(event) {
-            event.preventDefault();
-
-            const name = document.getElementById('accountName').value;
-            const accountData = {
-                type: document.getElementById('accountType').value,
-                apiKey: document.getElementById('apiKey').value,
-                apiUrl: document.getElementById('apiUrl').value,
-                email: document.getElementById('email').value,
-                description: document.getElementById('description').value,
-                customEnv: {}
-            };
-
-            // Collect custom env vars
-            const envVarsList = document.getElementById('envVarsList');
-            envVarsList.querySelectorAll('.env-var-item').forEach(item => {
-                const key = item.querySelector('[id^="envKey"]').value.trim();
-                const value = item.querySelector('[id^="envValue"]').value.trim();
-                if (key && value) {
-                    accountData.customEnv[key] = value;
-                }
-            });
-
-            if (Object.keys(accountData.customEnv).length === 0) {
-                delete accountData.customEnv;
-            }
-
-            // Collect model configuration based on account type
-            const accountType = document.getElementById('accountType').value;
-
-            if (accountType === 'Codex' || accountType === 'Droids') {
-                // Use simple model field
-                const simpleModel = document.getElementById('simpleModel').value.trim();
-                if (simpleModel) {
-                    accountData.model = simpleModel;
-                }
-
-                // Add wire_api for Codex accounts
-                if (accountType === 'Codex') {
-                    const wireApi = document.getElementById('wireApi').value;
-                    if (wireApi) {
-                        accountData.wireApi = wireApi;
-                        // Add envKey for env mode
-                        if (wireApi === 'env') {
-                            const envKey = document.getElementById('envKey').value.trim();
-                            if (envKey) {
-                                accountData.envKey = envKey;
-                            }
-                        }
-                    }
-                }
-            } else if (accountType === 'CCR') {
-                // Collect CCR config
-                const providerName = document.getElementById('ccrProviderName').value.trim();
-                const defaultModel = document.getElementById('ccrDefaultModel').value.trim();
-                const backgroundModel = document.getElementById('ccrBackgroundModel').value.trim();
-                const thinkModel = document.getElementById('ccrThinkModel').value.trim();
-
-                if (providerName && defaultModel && backgroundModel && thinkModel) {
-                    const models = [defaultModel, backgroundModel, thinkModel];
-                    const uniqueModels = [...new Set(models)];
-
-                    accountData.ccrConfig = {
-                        providerName,
-                        models: uniqueModels,
-                        defaultModel,
-                        backgroundModel,
-                        thinkModel
-                    };
-                }
-            } else {
-                // Collect model groups for Claude
-                accountData.modelGroups = {};
-                accountData.activeModelGroup = null;
-
-                const modelGroupsList = document.getElementById('modelGroupsList');
-                modelGroupsList.querySelectorAll('.model-group-item').forEach(item => {
-                const groupId = parseInt(item.id.replace('modelGroup', ''));
-                const groupName = document.getElementById(\`groupName\${groupId}\`).value;
-
-                const groupConfig = {};
-                const defaultModel = document.getElementById(\`groupDefaultModel\${groupId}\`).value.trim();
-                const opusModel = document.getElementById(\`groupOpusModel\${groupId}\`).value.trim();
-                const sonnetModel = document.getElementById(\`groupSonnetModel\${groupId}\`).value.trim();
-                const haikuModel = document.getElementById(\`groupHaikuModel\${groupId}\`).value.trim();
-                const subagentModel = document.getElementById(\`groupSubagentModel\${groupId}\`).value.trim();
-                const anthropicModel = document.getElementById(\`groupAnthropicModel\${groupId}\`).value.trim();
-
-                if (defaultModel) groupConfig.DEFAULT_MODEL = defaultModel;
-                if (opusModel) groupConfig.ANTHROPIC_DEFAULT_OPUS_MODEL = opusModel;
-                if (sonnetModel) groupConfig.ANTHROPIC_DEFAULT_SONNET_MODEL = sonnetModel;
-                if (haikuModel) groupConfig.ANTHROPIC_DEFAULT_HAIKU_MODEL = haikuModel;
-                if (subagentModel) groupConfig.CLAUDE_CODE_SUBAGENT_MODEL = subagentModel;
-                if (anthropicModel) groupConfig.ANTHROPIC_MODEL = anthropicModel;
-
-                item.querySelectorAll('.group-env-item').forEach(envItem => {
-                    const ek = envItem.querySelector('.group-env-key').value.trim();
-                    const ev = envItem.querySelector('.group-env-value').value.trim();
-                    if (ek && ev && !MODEL_KEY_NAMES.includes(ek)) groupConfig[ek] = ev;
-                });
-                accountData.modelGroups[groupName] = groupConfig;
-
-                    // Check if this is the active group
-                    if (activeModelGroup === groupId) {
-                        accountData.activeModelGroup = groupName;
-                    }
-                });
-
-                if (Object.keys(accountData.modelGroups).length === 0) {
-                    delete accountData.modelGroups;
-                    delete accountData.activeModelGroup;
-                }
-            }
-
-            try {
-                const url = editingAccount
-                    ? \`/api/accounts/\${encodeURIComponent(name)}\`
-                    : '/api/accounts';
-                const method = editingAccount ? 'PUT' : 'POST';
-
-                const response = await fetch(url, {
-                    method,
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ name, ...accountData })
-                });
-
-                const result = await response.json();
-
-                if (response.ok) {
-                    showToast(t('saveSuccess'), 'success');
-                    closeModal();
-                    await loadAccounts();
-                } else {
-                    showToast(result.error || t('saveFailed'), 'error');
-                }
-            } catch (error) {
-                showToast(t('saveFailed'), 'error');
-            }
-        }
-
-        async function deleteAccount(name) {
-            if (!confirm(\`\${t('confirmDelete')} "\${name}"?\`)) {
-                return;
-            }
-
-            try {
-                const response = await fetch(\`/api/accounts/\${encodeURIComponent(name)}\`, {
-                    method: 'DELETE'
-                });
-
-                const result = await response.json();
-
-                if (response.ok) {
-                    showToast(t('deleteSuccess'), 'success');
-                    await loadAccounts();
-                } else {
-                    showToast(result.error || t('deleteFailed'), 'error');
-                }
-            } catch (error) {
-                showToast(t('deleteFailed'), 'error');
-            }
-        }
-
-        async function exportAccounts() {
-            try {
-                const response = await fetch('/api/export');
-                const data = await response.json();
-
-                const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
-                const url = URL.createObjectURL(blob);
-                const a = document.createElement('a');
-                a.href = url;
-                a.download = 'ais-accounts-export.json';
-                a.click();
-                URL.revokeObjectURL(url);
-
-                showToast(t('exportSuccess'), 'success');
-            } catch (error) {
-                showToast(t('exportFailed'), 'error');
-            }
-        }
-
-        async function importAccounts(input) {
-            const file = input.files[0];
-            if (!file) return;
-
-            try {
-                const text = await file.text();
-                const data = JSON.parse(text);
-
-                const overwrite = confirm(t('confirmOverwrite'));
-
-                const response = await fetch('/api/import', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ ...data, overwrite })
-                });
-
-                const result = await response.json();
-
-                if (response.ok) {
-                    showToast(t('importMessage', { imported: result.imported, skipped: result.skipped }), 'success');
-                    await loadAccounts();
-                } else {
-                    showToast(result.error || t('importFailed'), 'error');
-                }
-            } catch (error) {
-                showToast(t('importFailed') + ': ' + error.message, 'error');
-            }
-
-            input.value = '';
-        }
-
         function showToast(message, type = 'success') {
             const toast = document.createElement('div');
             toast.className = \`toast \${type}\`;
+            toast.setAttribute('role', type === 'error' ? 'alert' : 'status');
             toast.textContent = message;
+            document.querySelector('.toast')?.remove();
             document.body.appendChild(toast);
 
             setTimeout(() => {
@@ -3650,86 +2262,33 @@ class UIServer {
             }, 3000);
         }
 
-        async function checkAccount(name) {
-            const checkBtn = document.getElementById(\`checkBtn_\${name}\`);
-            const statusBadge = document.getElementById(\`status_\${name}\`);
+        // Environment Variables Functions
+        let envData = null;
+        let envRevision = 0;
 
-            if (!checkBtn || !statusBadge) return;
-
-            checkBtn.disabled = true;
-            checkBtn.textContent = '检查中...';
-            statusBadge.title = '检查中...';
-            statusBadge.className = 'account-status unknown';
-
-            try {
-                const response = await fetch(\`/api/accounts/\${encodeURIComponent(name)}/check\`, {
-                    method: 'POST'
-                });
-
-                const result = await response.json();
-
-                if (result.success) {
-                    const statusMap = {
-                        'available': '可用',
-                        'unstable': '不稳定',
-                        'unavailable': '不可用'
-                    };
-
-                    statusBadge.title = statusMap[result.status] || '未知';
-                    statusBadge.className = \`account-status \${result.status}\`;
-                } else {
-                    statusBadge.title = '检查失败';
-                    statusBadge.className = 'account-status unavailable';
-                }
-            } catch (error) {
-                statusBadge.title = '检查失败';
-                statusBadge.className = 'account-status unavailable';
-                showToast('检查失败: ' + error.message, 'error');
-            } finally {
-                checkBtn.disabled = false;
-                checkBtn.textContent = '状态检查';
-            }
+        function sensitiveEnv(key, value) {
+            return /key|token|secret|password|credential|auth|cookie|header|passwd|bearer/i.test(key) ||
+                /:\\/\\/[^/\\s]*@/.test(value);
         }
 
-        // Environment Variables Functions
-        let envData = { project: null, user: null };
-        let editingEnvVar = null;
-        let editingEnvLevel = null;
-
-        // Mask sensitive value for display
         function maskEnvValue(key, value) {
-            if (!key || !value) return value;
-
-            // Check if variable name contains sensitive keywords
-            const isSensitive = key.includes('KEY') || key.includes('TOKEN') || key.includes('SECRET') || key.includes('PASSWORD');
-
-            if (!isSensitive) {
-                return value;
-            }
-
-            // For sensitive values, show first 2 + fixed 6 stars + last 2
-            const strValue = String(value);
-            if (strValue.length <= 4) {
-                // If value is too short, show all stars
-                return '*'.repeat(strValue.length);
-            }
-
-            const firstTwo = strValue.substring(0, 2);
-            const lastTwo = strValue.substring(strValue.length - 2);
-
-            return firstTwo + '******' + lastTwo;
+            return sensitiveEnv(key, value) ? '******' : value;
         }
 
         async function loadEnvVars() {
+            const revision = ++envRevision;
+            byId('envLoadError').textContent = '';
             try {
-                const filter = document.getElementById('envLevelFilter');
-                const level = filter ? filter.value : 'all';
-                const response = await fetch(\`/api/env?level=\${level}\`);
-                envData = await response.json();
-                renderEnvVars();
+                // Filtering is local. Both scopes are needed to determine overrides.
+                const next = await requestJson('/api/env?level=all');
+                if (revision !== envRevision) return;
+                envData = next;
             } catch (error) {
-                showToast(t('loadFailed'), 'error');
+                if (revision !== envRevision) return;
+                envData = null;
+                byId('envLoadError').textContent = t('envLoadFailed') + ' · ' + error.message;
             }
+            renderEnvVars();
         }
 
         function renderEnvVars() {
@@ -3737,6 +2296,11 @@ class UIServer {
             const emptyState = document.getElementById('envEmptyState');
             const filter = document.getElementById('envLevelFilter');
             const levelFilter = filter ? filter.value : 'all';
+            if (!envData) {
+                container.replaceChildren();
+                emptyState.classList.add('hidden');
+                return;
+            }
 
             let allEnvVars = [];
             const projectKeys = new Set(Object.keys((envData.project && envData.project.env) || {}));
@@ -3767,109 +2331,80 @@ class UIServer {
 
             emptyState.classList.add('hidden');
 
-            // Add masked value to each env var for display
-            allEnvVars.forEach(envVar => {
-                envVar.maskedValue = maskEnvValue(envVar.key, envVar.value);
-            });
+            // Account variables may contain quotes and markup. Keep both the
+            // labels and their values out of HTML and inline event handlers.
+            container.replaceChildren(...allEnvVars.map(({ key, level, value, configPath, overridden }) =>
+                el('div', { className: 'env-section' }, [
+                    el('div', { className: 'env-section-header' }, [
+                        el('div', { className: 'env-section-title' }, [
+                            el('h3', {}, key),
+                            el('span', { className: 'env-badge env-badge-' + level }, t(level + 'EnvConfig')),
+                            el('span', { className: 'env-badge env-badge-' + (overridden ? 'overridden' : 'effect') },
+                                t(!overridden ? 'envInEffect' : envData.project.env[key] === '' ? 'envOverriddenByEmpty' : 'envOverridden'))
+                        ]),
+                        el('div', { className: 'env-actions' }, [
+                            el('button', { className: 'btn btn-small', onClick: () => openEnvModal(key, level) }, t('edit')),
+                            el('button', { className: 'btn btn-small btn-danger', onClick: () => deleteEnvVar(key, level) }, t('delete'))
+                        ])
+                    ]),
+                    el('div', { className: 'env-section-body' }, [
+                        el('code', { className: 'info-value' }, value === '' ? t('envEmpty') : maskEnvValue(key, value)),
+                        el('div', { className: 'env-section-path' }, configPath)
+                    ])
+                ])
+            ));
+        }
 
-            // Render environment variables
-            container.innerHTML = allEnvVars.map(envVar => \`
-                <div class="env-section">
-                    <div class="env-section-header">
-                        <div class="env-section-title">
-                            <h3>\${envVar.key}</h3>
-                            <span class="env-badge \${envVar.level === 'project' ? 'env-badge-project' : 'env-badge-user'}">
-                                \${envVar.level === 'project' ? t('projectEnvConfig') : t('userEnvConfig')}
-                            </span>
-                            \${envVar.overridden
-                                ? \`<span class="env-badge env-badge-overridden">\${t('envOverridden')}</span>\`
-                                : \`<span class="env-badge env-badge-effect">\${t('envInEffect')}</span>\`}
-                        </div>
-                        <div class="env-actions">
-                            <button class="btn-icon" onclick="editEnvVar('\${envVar.key}', '\${envVar.level}')" title="\${t('edit')}">
-                                <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
-                                    <path d="M12.146.146a.5.5 0 0 1 .708 0l3 3a.5.5 0 0 1 0 .708l-10 10a.5.5 0 0 1-.168.11l-5 2a.5.5 0 0 1-.65-.65l2-5a.5.5 0 0 1 .11-.168l10-10zM11.207 2.5 13.5 4.793 14.793 3.5 12.5 1.207 11.207 2.5zm1.586 3L10.5 3.207 4 9.707V10h.5a.5.5 0 0 1 .5.5v.5h.5a.5.5 0 0 1 .5.5v.5h.293l6.5-6.5zm-9.761 5.175-.106.106-1.528 3.821 3.821-1.528.106-.106A.5.5 0 0 1 5 12.5V12h-.5a.5.5 0 0 1-.5-.5V11h-.5a.5.5 0 0 1-.468-.325z"/>
-                                </svg>
-                            </button>
-                            <button class="btn-icon btn-icon-danger" onclick="deleteEnvVar('\${envVar.key}', '\${envVar.level}')" title="\${t('delete')}">
-                                <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
-                                    <path d="M5.5 5.5A.5.5 0 0 1 6 6v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5zm2.5 0a.5.5 0 0 1 .5.5v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5zm3 .5a.5.5 0 0 0-1 0v6a.5.5 0 0 0 1 0V6z"/>
-                                    <path fill-rule="evenodd" d="M14.5 3a1 1 0 0 1-1 1H13v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V4h-.5a1 1 0 0 1-1-1V2a1 1 0 0 1 1-1H6a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1h3.5a1 1 0 0 1 1 1v1zM4.118 4 4 4.059V13a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1V4.059L11.882 4H4.118zM2.5 3V2h11v1h-11z"/>
-                                </svg>
-                            </button>
-                        </div>
-                    </div>
-                    <div class="env-section-body">
-                        <div class="info-value" style="font-family: monospace; word-break: break-all;">\${envVar.maskedValue}</div>
-                        <div class="info-value small" style="margin-top: 6px; color: var(--text-tertiary); word-break: break-all;">\${envVar.configPath}</div>
-                    </div>
-                </div>
-            \`).join('');
+        function updateEnvValueType() {
+            const value = byId('envValue');
+            value.type = sensitiveEnv(byId('envModalKey').value, value.value) ? 'password' : 'text';
         }
 
         function showAddEnvModal() {
-            editingEnvVar = null;
-            editingEnvLevel = null;
-            document.getElementById('envModalTitle').textContent = t('addEnvVarTitle');
-            document.getElementById('envForm').reset();
-            document.getElementById('envModal').classList.add('active');
+            const level = byId('envLevelFilter').value;
+            openEnvModal(null, level === 'project' ? 'project' : 'user');
         }
 
-        function editEnvVar(key, level) {
-            editingEnvVar = key;
-            editingEnvLevel = level;
-            document.getElementById('envModalTitle').textContent = t('editEnvVarTitle');
-
-            // Set form values
-            document.getElementById('envModalKey').value = key;
-            document.getElementById('envModalKey').disabled = true; // Can't change key when editing
-            document.getElementById('envLevel').value = level;
-            document.getElementById('envLevel').disabled = true; // Can't change level when editing
-
-            // Get the value
-            const envObj = level === 'project' ? envData.project : envData.user;
-            if (envObj && envObj.env && envObj.env[key]) {
-                document.getElementById('envValue').value = envObj.env[key];
-            }
-
-            document.getElementById('envModal').classList.add('active');
+        function openEnvModal(key, level) {
+            const editing = key !== null;
+            byId('envForm').reset();
+            byId('envFormError').textContent = '';
+            byId('envModalTitle').textContent = t(editing ? 'editEnvVarTitle' : 'addEnvVarTitle');
+            byId('envModalKey').value = key ?? '';
+            byId('envModalKey').disabled = editing;
+            byId('envLevel').value = level;
+            byId('envLevel').disabled = editing;
+            byId('envValue').value = editing ? envData[level].env[key] ?? '' : '';
+            updateEnvValueType();
+            byId('envModal').showModal();
+            byId(editing ? 'envValue' : 'envModalKey').focus();
         }
+
+        function closeEnvModal() {
+            byId('envModal').close();
+        }
+
+        byId('envModal').addEventListener('close', () => byId('envForm').reset());
 
         async function saveEnvVar(event) {
             event.preventDefault();
-
-            const key = document.getElementById('envModalKey').value.trim();
-            const value = document.getElementById('envValue').value.trim();
-            const level = document.getElementById('envLevel').value;
-
+            const key = byId('envModalKey').value.trim();
+            const value = byId('envValue').value.trim();
+            const level = byId('envLevel').value;
+            byId('envFormError').textContent = '';
             try {
-                const response = await fetch('/api/env', {
+                await requestJson('/api/env', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ key, value, level })
                 });
-
-                const result = await response.json();
-
-                if (response.ok) {
-                    showToast(t('envSaveSuccess'), 'success');
-                    closeEnvModal();
-                    loadEnvVars();
-                } else {
-                    showToast(t('envSaveFailed') + ': ' + result.error, 'error');
-                }
+                closeEnvModal();
+                if (byId('envLevelFilter').value !== 'all') byId('envLevelFilter').value = level;
+                showToast(t('envSaveSuccess'));
+                await loadEnvVars();
             } catch (error) {
-                showToast(t('envSaveFailed') + ': ' + error.message, 'error');
+                byId('envFormError').textContent = t('envSaveFailed') + ' · ' + error.message;
             }
-        }
-
-        function closeEnvModal() {
-            document.getElementById('envModal').classList.remove('active');
-            document.getElementById('envForm').reset();
-            document.getElementById('envModalKey').disabled = false;
-            document.getElementById('envLevel').disabled = false;
-            editingEnvVar = null;
-            editingEnvLevel = null;
         }
 
         async function deleteEnvVar(key, level) {
@@ -3893,11 +2428,6 @@ class UIServer {
             } catch (error) {
                 showToast(t('envDeleteFailed') + ': ' + error.message, 'error');
             }
-        }
-
-        function updateEnvLevelOptions() {
-            // Can be used to update options based on context
-            // Currently no dynamic updates needed
         }
 
         // MCP Functions

@@ -2,91 +2,56 @@
 
 ## 目录结构
 
-```
+```text
 commands/
-├── README.md      # 本文件 - 模块说明
-├── helpers.js     # ✅ 辅助函数 (maskApiKey, validateAccount)
-├── account.js     # ⏳ 账号管理命令
-├── model.js       # ⏳ 模型组管理命令
-├── utility.js     # ⏳ 工具类命令
-└── index.js       # ⏳ 统一导出接口
+├── add.js         # 添加账号，交互选项和预设
+├── account.js     # 项目绑定、状态和账号管理
+├── agents.js      # 支持列表与本机 PATH 检测
+├── launch.js      # 各工具的原生启动和配置核对
+├── model.js       # Claude Code 模型组
+├── env.js         # Claude Code 环境变量
+├── mcp.js         # MCP 服务器
+├── utility.js     # 路径、诊断、Web UI
+├── helpers.js     # 敏感信息遮罩
+└── index.js       # 导出 Commander 使用的命令
 ```
 
 ## 模块职责
 
-### helpers.js ✅
-**辅助函数** - 所有模块共用的工具函数
+### add.js 和 account.js
 
-- `maskApiKey(apiKey)` - API密钥遮罩显示
-- `validateAccount(apiKey, apiUrl)` - 验证账号有效性
+- `addAccount(name, options)` 支持 `-t, --type`、`--base-url`、`--model`、`--auth-mode`、`--use`、`--advanced`。交互式添加支持 Claude 协议预设。`--key-stdin` 要求名称、类型和管道中的单行密钥，禁止静默覆盖。
+- `listAccounts(options)` 和 `useAccount(nameOrId, options)` 支持按工具筛选。使用 `-t cc` 或 `-t codex` 可分别选择项目账号。
+- `showStatus({ json })` 输出项目路径与各工具绑定。`showInfo(tool)` 和 `showCurrent(tool)` 省略工具名时查询最近切换的账号。
+- `removeAccount(nameOrId)` 删除账号，`exportAccount(nameOrId)` 导出含敏感信息的账号 JSON。
 
-### account.js
-**账号管理** - 处理账号的 CRUD 操作
+### agents.js 和 src/agents
 
-- `addAccount(name, options)` - 添加新账号
-- `listAccounts()` - 列出所有账号
-- `useAccount(name)` - 切换到指定账号
-- `showInfo()` - 显示当前项目账号信息
-- `removeAccount(name)` - 删除账号
-- `showCurrent()` - 显示当前账号名称
-- `exportAccount(name)` - 导出账号配置
-- `promptForModelGroup()` - 模型组配置提示（内部使用）
+`ais agents` 仅读取程序定义和 PATH。`src/agents/index.js` 注册扩展工具，`publicAgents()` 只返回网页需要的非敏感元数据。每个工具定义账号类型、命令、原生程序、凭据标签、可选的别名、模型与地址能力。添加、导入、编辑、绑定和启动均使用 `validateAgent`。`prepare(account, args)` 只构造本次启动需要的参数、环境和待清除的变量名。原生程序和变量名称只能来自内置定义。
 
-### model.js
-**模型组管理** - 管理 Claude 账号的模型组配置
+`ais add <新名称> -t <工具> --from <名称或 ID>` 可在 Codex、OpenCode、Kilo、Qwen、Aider、Goose 之间复制密钥、原地址与模型。各副本独立保存，复制不接受 `--base-url`。
 
-- `listModelGroups()` - 列出模型组
-- `addModelGroup(name)` - 添加模型组
-- `useModelGroup(name)` - 切换模型组
-- `removeModelGroup(name)` - 删除模型组
-- `showModelGroup(name)` - 显示模型组详情
+### launch.js
+
+`src/index.js` 在解析其他命令之前，将各工具启动命令的原生参数传给 `launch(toolName, argv)`。启动器、`ais doctor`、`ais status` 和 Web UI 共用 `src/config/binding.js` 的 `checkBinding(account)`。只有需要重新应用的工具会进入 `staleAccounts`。无参数的交互启动可以确认后重新应用，脚本遇到配置不一致时直接报错。
+
+- 只在启动时注入凭据的扩展工具不生成配置文件，`ais use` 只保存绑定并处理 Git 忽略项。`ais <tool>` 每次读取最新账号，透传标准流和退出码。
+- Codex CLI 0.134.0 及以上使用独立的 Responses profile。启动器设置 `--profile` 并向子进程提供密钥，不允许重复指定 profile。
+- Claude Code 从 `getLaunchEnv(account)` 读取账号专用配置，子进程清理冲突的认证、地址和模型变量。通过私有的临时 `--settings` 文件明确覆盖连接设置，退出时清理。其他自定义变量保留在 `.claude/settings.local.json`。
+
+### model.js、env.js 和 mcp.js
+
+`ais model` 通过 `getProjectAccount('Claude')` 获取项目的 Claude Code 账号，支持 `list`、`add`、`use`、`remove`、`show` 和 `refresh`。`ais env` 管理 Claude Code 环境变量。`ais mcp` 管理服务器及项目启用状态。
 
 ### utility.js
-**工具类命令** - 诊断和辅助功能
 
-- `showPaths()` - 显示配置文件路径
-- `doctor()` - 诊断配置问题
-- `startUI()` - 启动 Web UI 管理界面
-
-### index.js
-**统一导出** - 导出所有命令供主程序使用
-
-```javascript
-module.exports = {
-  // Account commands
-  addAccount,
-  listAccounts,
-  useAccount,
-  showInfo,
-  removeAccount,
-  showCurrent,
-  exportAccount,
-
-  // Model commands
-  listModelGroups,
-  addModelGroup,
-  useModelGroup,
-  removeModelGroup,
-  showModelGroup,
-
-  // Utility commands
-  showPaths,
-  doctor,
-  startUI
-};
-```
+- `showPaths()` 显示当前项目和各工具的配置位置。
+- `doctor({ fix })` 默认只执行本地检查。`ais doctor --fix` 先备份全局 `config.toml`，只把可识别的旧 AIS provider 的 `wire_api = "chat"` 改为 `"responses"`。备份保留原文，可能含密钥。
+- `startUI(options)` 在 `127.0.0.1` 启动项目管理页，`--no-open` 可跳过自动打开浏览器。
 
 ## 依赖关系
 
-```
-index.js (主入口)
-    ↓
-commands/index.js (命令导出)
-    ↓
-├─ account.js → helpers.js
-├─ model.js → helpers.js
-└─ utility.js → helpers.js
-```
+`src/index.js` 无参数时在交互式终端打开菜单，其余管理命令通过 `commands/index.js` 导出。各命令在调用时加载，查看帮助和版本不会创建账号文件。终端与 Web UI 共用 `ConfigManager.setProjectAccount`，由 `src/config/switch-transaction.js` 处理切换期间捕获的写入异常。目录查找从当前位置向上进行，到最近的 Git 根目录为止。没有 AIS 配置和 Git 根目录时，使用当前目录。`src/config/validate.js` 校验账号和地址，`helpers.js` 负责显示遮罩。
 
 ## 迁移状态
 

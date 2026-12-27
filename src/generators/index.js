@@ -9,6 +9,9 @@ const DroidsGenerator = require('./droids-generator');
 const { ACCOUNT_TYPES } = require('../constants');
 
 function createGenerator(accountType, projectRoot) {
+  if (require('../agents').agentFor(accountType)) {
+    throw new Error(`${accountType} is configured at launch / 此工具不生成项目配置文件`);
+  }
   const generators = {
     [ACCOUNT_TYPES.CLAUDE]: ClaudeGenerator,
     [ACCOUNT_TYPES.CODEX]: CodexGenerator,

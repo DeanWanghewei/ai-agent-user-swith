@@ -28,7 +28,8 @@ const okFetch = (payload, calls) => async (url) => {
   assert.strictEqual(registry.validateRegistryPayload({ presets: 'x' }), null);
   assert.strictEqual(registry.validateRegistryPayload(null), null);
 
-  // --- url resolution via env ---
+  // Exercise defaults independently of the developer's offline/mirror setting.
+  delete process.env.AIS_PRESETS_REGISTRY_URL;
   assert.deepStrictEqual(registry.getRegistryUrls(), registry.DEFAULT_REGISTRY_URLS, 'defaults without env');
   process.env.AIS_PRESETS_REGISTRY_URL = 'https://mirror.example/r.json, https://mirror2.example/r.json';
   assert.deepStrictEqual(registry.getRegistryUrls(), ['https://mirror.example/r.json', 'https://mirror2.example/r.json']);
@@ -104,6 +105,5 @@ const okFetch = (payload, calls) => async (url) => {
   entry = await registry.ensureFresh({ fetchImpl: async () => { throw new Error('down'); } });
   assert.strictEqual(entry, null, 'no cache and no network → null, caller uses built-ins');
 
-  fs.rmSync(process.env.AIS_TEST_HOME, { recursive: true, force: true });
   console.log('registry.test.js OK');
-})();
+})().finally(() => fs.rmSync(process.env.AIS_TEST_HOME, { recursive: true, force: true }));

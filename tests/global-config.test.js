@@ -5,6 +5,7 @@ const os = require('os');
 const GlobalConfigManager = require('../src/config/global-config');
 
 const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ais-home-'));
+process.on('exit', () => fs.rmSync(fakeHome, { recursive: true, force: true }));
 process.env.HOME = fakeHome;
 process.env.USERPROFILE = fakeHome;
 

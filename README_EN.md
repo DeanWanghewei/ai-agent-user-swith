@@ -2,15 +2,16 @@
 
 [简体中文](README.md) | English
 
-A cross-platform CLI tool to manage and switch between Claude/Codex/Droids account configurations for different projects.
+Choose independent **Codex, Claude Code, Gemini, Qwen, OpenCode and other CLI accounts** in the same project. Run `ais agents --installed` to discover local clients or `ais ui` to manage accounts in your browser.
 
 ## Features
 
 - **Cross-Platform**: Works seamlessly on macOS, Linux, and Windows
 - **Multiple Accounts**: Store and manage multiple AI service accounts
-- **Project-Specific**: Each project can use a different account
+- **Project accounts** — `ais status` shows the project path and each tool’s account
 - **Smart Directory Detection**: Works in any subdirectory of your project (like git)
-- **Claude Code Integration**: Automatically generates `.claude/settings.local.json` for Claude Code CLI
+- **Claude Code** — API key and Bearer token authentication, preserving local permissions and other settings
+- **Codex CLI** — standalone Responses profiles that leave your global login intact
 - **Secure Storage**: Account credentials stored locally in your home directory
 - **Interactive CLI**: Easy-to-use interactive prompts for all operations
 - **Account Types**: Support for Claude, Codex, CCR (Claude Code Router), Droids, and other AI services
@@ -49,7 +50,7 @@ export PATH="$PATH:$(npm config get prefix)/bin"
 
 ```bash
 # Clone the repository
-git clone https://github.com/yourusername/ai-agent-user-swith.git
+git clone https://github.com/DeanWanghewei/ai-agent-user-swith.git
 cd ai-agent-user-swith
 
 # Install dependencies
@@ -61,21 +62,134 @@ npm link
 
 ## Usage
 
+### Quick Start
+
+Install the CLI you plan to use and check `codex --version` or `claude --version`. Codex CLI requires 0.134.0 or later.
+
+Run `ais` in the project directory to open the menu. The first interactive `ais codex` or `ais cc` also offers to select or add an account. AIS manages API credentials and endpoints. The native tools manage your existing subscription logins.
+
+#### Choose a client
+
+Run `ais agents` for the full list. `ais agents --installed` checks PATH without running any clients. Use the tool name with `ais add -t`, `ais use -t`, `ais current` and `ais <tool>`.
+
+```bash
+ais agents --installed
+ais add research -t gemini --use
+ais gemini -p "Summarize this project"
+ais add review -t opencode --model my-model --base-url https://gateway.example.com/v1 --use
+ais opencode run "Review recent changes"
+```
+
+| Client and native documentation | Tool | Account |
+|---|---|---|
+| [Codex CLI](https://developers.openai.com/codex/config-advanced/#profiles) | `codex` | Responses API, Codex CLI ≥ 0.134.0 |
+| [Claude Code](https://code.claude.com/docs/en/authentication) | `cc` | Anthropic API key or bearer token |
+| [Gemini CLI](https://geminicli.com/docs/reference/configuration/) | `gemini` | Gemini API key, optional endpoint and model |
+| [Qwen Code](https://qwenlm.github.io/qwen-code-docs/en/users/configuration/auth/) | `qwen` | DashScope China by default, supports a custom gateway |
+| [OpenCode](https://opencode.ai/docs/providers/) | `opencode` | Chat Completions, model ID required |
+| [Kilo CLI](https://kilo.ai/docs/code-with-ai/platforms/cli) | `kilo` | Chat Completions, model ID required |
+| [Kimi Code CLI](https://www.kimi.com/code/docs/en/kimi-code-cli/configuration/env-vars) | `kimi` | Requires `KIMI_MODEL_*` support, defaults to `kimi-for-coding` |
+| [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/authenticate-copilot-cli) | `copilot` | Fine-grained GitHub token with Copilot Requests permission |
+| [Cursor CLI](https://cursor.com/changelog/cli-jan-08-2026) | `cursor` | Cursor API key for `cursor-agent` |
+| [Amp CLI](https://ampcode.com/docs/cli) | `amp` | Amp access token |
+| [Factory Droid](https://github.com/Factory-AI/droid-action) | `factory` | Factory API key for `droid` |
+| [Continue CLI](https://docs.continue.dev/cli/quickstart) | `cn` | Continue Hub token, uses native model configuration |
+| [Mistral Vibe](https://docs.mistral.ai/vibe/code/cli/api-keys-profiles) | `vibe` | Mistral API key, optional configured model alias |
+| [Aider](https://aider.chat/docs/llms/openai-compat.html) | `aider` | OpenAI-compatible API, model ID required |
+| [Goose](https://github.com/aaif-goose/goose/blob/main/documentation/docs/getting-started/providers.md) | `goose` | OpenAI provider, model ID required |
+| [Qoder CLI](https://docs.qoder.com/cli/authentication) | `qoder` | Qoder personal access token |
+| [CodeBuddy Code](https://www.codebuddy.cn/docs/cli/iam) | `codebuddy` | China edition API key |
+
+**When settings apply.** For the additional clients, `ais use` remembers the selection. Launch via `ais <tool>` to pass the latest account to that process. These adapters leave native logins in place and write no credentials to the project. Direct native launches use their own settings. The AIS account store in your home directory and exported JSON contain plaintext credentials. The legacy `droids` option still writes `.droids/config.json`. Use `-t factory` for Factory API keys.
+
+**Reuse a gateway.** Between Codex, Qwen, OpenCode, Kilo, Aider and Goose, `--from` copies the existing key and endpoint to an independent account. You can change the model. Existing names and endpoint overrides are refused. Check that the provider supports the target protocol. Codex uses Responses and the other five use Chat Completions.
+
+```bash
+ais add review-kilo -t kilo --from review --use
+ais add review-codex -t codex --from review --model my-responses-model
+```
+
+**Compatibility notes**
+
+- Gemini CLI 0.73.0 supports a per-run authentication override. Older versions and organization policies may affect the result. Use HTTPS or local HTTP.
+- Qwen Code runs with `--bare` so a saved provider with a matching model cannot override the account. This also skips preferences, extensions and MCP loading. The default model is `qwen3-coder-plus`. Set the correct regional endpoint for international DashScope accounts.
+- OpenCode 1.19.6 and Kilo CLI 7.11.3 were tested with a loopback provider. AIS selects the model and provider for the session. Run the native CLI directly to debug configuration, attach to a remote server or specify `-m` yourself.
+- Copilot BYOK files and CodeBuddy `apiKeyHelper` or `models.json` can affect routing. CLI tokens do not switch IDE or browser logins.
+
+#### First setup
+
+Run either or both `add` commands and enter each API key at the prompt. `--use` selects the new account for this project immediately.
+
+```bash
+ais add work-codex -t codex --use
+ais add work-cc -t cc --use
+ais status
+```
+
+```bash
+ais codex              # Launch Codex CLI
+ais cc                 # Launch Claude Code
+```
+
+#### Switch between saved accounts
+
+```bash
+ais ls -t codex        # List Codex accounts
+ais use -t cc          # Pick a Claude Code account
+ais use work-codex     # A numeric ID from ais ls also works
+ais current cc         # Check the Claude Code selection
+ais current codex      # Check the Codex selection
+ais status --json      # Read project status in scripts
+```
+
+`-t` is short for `--type`. Repeat `ais use` to regenerate settings. Start a new session after switching. Existing processes keep their previous settings. By default, `ais model` manages the project’s Claude Code account, even after switching Codex.
+
+**Check that changes took effect.** Run `ais status`. If a tool needs reapplying, use the exact `ais use <ID>` command shown or click **Reapply** in the Web UI. Editing notes alone requires no action. The Codex launcher reads the key at startup, so rotating just that key requires no profile update.
+
+In `ais status --json`, `activeAccounts` lists the selected accounts. Only mismatches add `staleAccounts`, such as `{"Claude":"team"}`. `ais current cc` prints the selected name. Starting `ais cc` or `ais codex` interactively without arguments offers to reapply mismatched settings and defaults to cancelling. With arguments or piped input the launcher exits with a nonzero status and leaves the files unchanged.
+
+#### Custom endpoints and scripts
+
+```bash
+# Replace the example URL and model with your provider’s values
+ais add relay -t cc --base-url https://gateway.example.com --auth-mode token --model my-model --use
+
+# Bash / zsh with a key already supplied by your environment or secret manager
+printf '%s\n' "$OPENAI_API_KEY" | ais add ci-codex -t codex --key-stdin --use
+```
+
+`--key-stdin` reads one line from a pipe. It requires a name and type and refuses to overwrite an existing account. In interactive mode, `--advanced` prompts for email, description, custom environment variables, and Claude model groups. See `ais add --help` for all options.
+
+#### Switch in the Web UI
+
+Run `ais ui` and check the project path before applying an account. Click `#ID` to copy its switch command. When editing, choose whether to save only or also apply to this project. JSON import provides a preview and skips duplicate names by default. Deleting an account leaves generated project files in place. They may still contain credentials.
+
+The connection check sends a `HEAD` request without credentials. A 401 still indicates a reachable address. Confirm authentication and model access in a real session.
+
+The server listens on a random port on `127.0.0.1`. Use `ais ui --no-open` to print the address without launching a browser. Closing the browser leaves the server running. Press `Ctrl+C` in the terminal to stop it.
+
 ### Commands Overview
 
 | Command | Alias | Description |
 |---------|-------|-------------|
-| `ais add [name]` | - | Add a new account configuration |
-| `ais list` | `ls` | List all available accounts with IDs |
-| `ais use [name-or-id]` | - | Set account for current project by name or ID |
-| `ais info` | - | Show current project's account info |
-| `ais current` | - | Show current account name |
+| `ais` | - | Open the menu in an interactive terminal |
+| `ais agents [--installed] [--json]` | `tools` | List supported clients and check local installation |
+| `ais <tool> [args...]` | - | Launch the CLI using the selected project account |
+| `ais add [name] [-t tool] [--use]` | - | Add an account and optionally apply it to this project |
+| `ais list [-t tool]` | `ls` | List accounts and IDs, optionally filtered by tool |
+| `ais use [name-or-id] [-t tool]` | - | Switch by name, ID, or interactive selection |
+| `ais status [--json]` | - | Show the project path and each tool’s account, optionally as JSON |
+| `ais info [tool]` | - | Show account details for one tool or the last selection |
+| `ais current [tool]` | - | Print only the name, defaulting to the most recent selection |
+| `ais codex [args...]` | - | Launch Codex CLI with the project account and forward native arguments |
+| `ais cc [args...]` | `ais claude` | Launch Claude Code with the project account and forward native arguments |
 | `ais remove [name-or-id]` | `rm` | Remove an account by name or ID |
-| `ais model list` | `ls` | List all model groups for current account |
+| `ais model list` | `ls` | List model groups for this project’s Claude Code account |
 | `ais model add [name]` | - | Add a new model group |
 | `ais model use <name>` | - | Switch to a different model group |
 | `ais model remove [name]` | `rm` | Remove a model group |
 | `ais model show [name]` | - | Show model group configuration |
+| `ais model refresh [name]` | - | Refresh model groups for a preset account |
 | `ais mcp add [name]` | - | Add a new MCP server |
 | `ais mcp list` | `ls` | List all MCP servers |
 | `ais mcp show [name]` | - | Show MCP server details |
@@ -85,118 +199,16 @@ npm link
 | `ais mcp disable [name]` | - | Disable MCP server for current project |
 | `ais mcp enabled` | - | Show enabled MCP servers |
 | `ais mcp sync` | - | Sync MCP configuration to Claude Code |
-| `ais ui` | - | Start web-based UI manager |
+| `ais ui [--no-open]` | - | Start the local Web UI, optionally without opening a browser |
 | `ais paths` | - | Show configuration file paths |
-| `ais doctor` | - | Diagnose configuration issues |
+| `ais doctor [--fix]` | - | Check local settings or opt in to repairing legacy AIS Codex providers |
 | `ais export <name-or-id>` | - | Export account as JSON by name or ID |
 | `ais help` | - | Display help information |
 | `ais --version` | - | Show version number |
 
-### Quick Start
-
-#### 1. Add an Account
-
-Add your first account interactively:
-
-```bash
-ais add
-```
-
-Or specify a name directly:
-
-```bash
-ais add my-claude-account
-```
-
-You'll be prompted to enter:
-- Account type (Claude, Codex, CCR, Droids, Other)
-- API Key
-- API URL (optional)
-- Organization ID (optional)
-- Email (optional)
-- Description (optional)
-- Custom environment variables (optional)
-  - Enter in `KEY=VALUE` format (e.g., `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`)
-  - The tool will display all added variables before completion
-  - Press Enter without input to finish adding variables
-
-#### 2. List All Accounts
-
-View all your configured accounts with their IDs:
-
-```bash
-ais list
-# or
-ais ls
-```
-
-Example output:
-```
-📋 Available Accounts:
-
-● [1] my-claude-account
-   Type: Claude
-   API Key: sk-a****xyz
-   ...
-
-  [2] work-codex
-   Type: Codex
-   API Key: sk-b****abc
-   ...
-```
-
-The active account for the current project will be marked with a green dot.
-
-#### 3. Switch Account for Current Project
-
-Set which account to use in your current project (by name or ID):
-
-```bash
-# Use account by name
-ais use my-claude-account
-
-# Or use account by ID (faster)
-ais use 1
-```
-
-Or select interactively:
-
-```bash
-ais use
-```
-
-**Note:** This command automatically generates `.claude/settings.local.json` for Claude Code CLI integration.
-You can run this command from any subdirectory within your project - it will automatically find the project root.
-
-#### 4. Check Current Project Info
-
-See which account is active for your current project:
-
-```bash
-ais info
-```
-
-Or just show the account name:
-
-```bash
-ais current
-```
-
-**Note:** These commands work from any subdirectory within your project, similar to how git commands work.
-
-#### 5. Remove an Account
-
-Remove an account you no longer need:
-
-```bash
-ais remove old-account
-# or
-ais rm
-```
-
 ### Preset Providers
 
-The first step of `ais add` lets you pick a built-in **Claude-protocol (Anthropic-compatible) preset** — just enter the API Key and confirm/edit the Base URL to quickly create a well-configured Claude account:
+Run `ais add` to choose a built-in **Anthropic-compatible preset**. Check the Base URL, then enter your API key and choose a model group.
 
 | Provider | Base URL | Recommended model (auto-latest) |
 |---|---|---|
@@ -208,7 +220,7 @@ The first step of `ais add` lets you pick a built-in **Claude-protocol (Anthropi
 ```bash
 ais add
 # Select provider → GLM (or MiniMax / Qwen / Kimi / Custom)
-# Enter API Key → latest flagship models are fetched automatically → confirm or edit Base URL → choose active model group
+# Confirm or edit the Base URL → enter API key → choose the active model group
 ```
 
 - **Provider-level env** (all presets): `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1`
@@ -225,7 +237,7 @@ ais add
 
 When a provider releases a new model (e.g. GLM-5.3) you do **not** need to wait for an ais release — two layers keep you current:
 
-1. **Live discovery**: right after you enter an API Key in `ais add`, and whenever you run `ais model refresh`, ais queries the provider's model list (`/v1/models`) with your key and resolves the latest flagship automatically (GLM / MiniMax / Kimi; Qwen has no such endpoint and uses recommended values)
+1. **Live discovery.** When adding a preset or running `ais model refresh`, AIS can query the matching provider’s same-origin model list with your API key. It refuses redirects. Changing the preset URL or passing `--model` during setup skips this request. If discovery fails or is unavailable, AIS uses recommended values.
 2. **Remote registry**: recommended values come from [`presets.registry.json`](./presets.registry.json) at the repo root (cached locally for 24h; GitHub raw first, with a jsDelivr npm mirror fallback for networks where GitHub is blocked). The maintainer updates that single JSON and users pick it up within a day — no npm release required
 
 **When the network is unreachable, ais silently falls back** to the local cache / values bundled with the package — no errors, no blocking. You can always edit model groups manually (`ais model add` / Web UI).
@@ -233,12 +245,12 @@ When a provider releases a new model (e.g. GLM-5.3) you do **not** need to wait 
 Upgrade an existing account to the latest models:
 
 ```bash
-ais model refresh           # current project account: fetch latest models, preview diff, apply on confirm
+ais model refresh           # Preview updates for this project’s Claude Code account
 ais model refresh <name>    # a specific account
 ais model refresh --yes     # skip confirmation (for scripts)
 ```
 
-Advanced: the `AIS_PRESETS_REGISTRY_URL` env var points ais at a custom registry (comma-separate several, e.g. an internal mirror); set it to `off` to disable all network access.
+Advanced: the `AIS_PRESETS_REGISTRY_URL` env var points ais at a custom registry (comma-separate several, e.g. an internal mirror); set it to `off` to disable remote registry updates. Provider model discovery runs separately.
 
 ### Advanced Usage
 
@@ -249,6 +261,10 @@ See where your configurations are stored:
 ```bash
 ais paths
 ```
+
+#### Diagnose configuration issues
+
+Check `ais status` for the selected project and accounts, then run `ais doctor` to check local settings and CLI versions. It does not send a model request or verify API keys, credit balances, or model access.
 
 #### Export Account Configuration
 
@@ -269,147 +285,52 @@ All accounts are stored globally in your home directory:
 
 ### Project Configuration
 
-Each project stores its active account reference in:
+AIS searches upward for `.ais-project-config` and stops at the nearest Git root. On first use in a Git subdirectory, it writes settings at the repository root. If neither exists, AIS uses the current directory. Check the path with `ais status`.
 
-```
-./.ais-project-config
-```
+The `activeAccounts` map in `.ais-project-config` records one account per tool. `activeAccount` retains the most recent selection. Older files gain the map on the next switch. CCR and Other share the Claude Code selection. Codex and Droids each have their own.
 
-This file is created automatically when you run `ais use` and should be added to `.gitignore`.
+AIS records account IDs when switching. Recreating a deleted account under the same name requires a new selection. AIS also records fingerprints of applied custom variables so that reapplying can remove obsolete entries while keeping manual changes. Older projects gain this information on the next successful switch.
+
+If a write fails during a switch, AIS tries to restore changed files and permissions. It keeps subsequent external edits and reports the affected paths. This recovery covers errors caught by the running process. A forced shutdown or power loss can interrupt it.
 
 ### Claude Code Integration
 
-When you run `ais use`, the tool automatically creates `.claude/settings.local.json` with the following structure:
-
-```json
-{
-  "env": {
-    "ANTHROPIC_AUTH_TOKEN": "your-api-key",
-    "ANTHROPIC_BASE_URL": "your-api-url",
-    "ANTHROPIC_ORGANIZATION_ID": "your-org-id",
-    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"
-  },
-  "permissions": {
-    "allow": [],
-    "deny": [],
-    "ask": []
-  }
-}
+```bash
+ais add direct -t cc --auth-mode apiKey --use
+ais cc
 ```
 
-This ensures Claude Code CLI automatically uses the correct account for your project.
+| Authentication | Claude Code variable | Use for |
+|---|---|---|
+| `--auth-mode apiKey` | `ANTHROPIC_API_KEY` | Anthropic’s API or a gateway expecting `X-Api-Key` |
+| `--auth-mode token` | `ANTHROPIC_AUTH_TOKEN` | Proxies that use `Authorization: Bearer` |
+
+New Claude Code accounts default to `apiKey` for a blank URL or `https://api.anthropic.com` and `token` for custom gateways. Older accounts without an explicit mode keep using `token`. Claude Code may ask for confirmation the first time you use an API key interactively. See [Claude Code authentication](https://code.claude.com/docs/en/authentication#authentication-precedence).
+
+When switching, AIS updates `.claude/settings.local.json` and clears conflicting credentials, old endpoints and models. It preserves permissions, MCP settings, and unrelated environment variables. Set the credential and URL in their dedicated account fields. Both `ais cc` and `ais claude` forward native arguments, for example `ais cc --version`.
+
+The local settings explicitly set the endpoint and clear the unused credential with an empty string. To prevent inherited settings from overriding the selected credentials, `ais cc` supplies a private temporary `--settings` file and removes it when the child exits. Do not pass a second `--settings` option. If an older project reports a mismatch, reapply the account with `ais use -t cc`.
+
+Both `ais env` and the Web UI use `$CLAUDE_CONFIG_DIR/settings.json` for user settings, defaulting to `~/.claude/settings.json`.
 
 ### Codex Integration
 
-When you add a **Codex** type account and run `ais use`, the tool automatically creates a profile in `~/.codex/config.toml` and a `.codex-profile` file in your project directory.
-
-#### Adding a Codex Account
-
-When adding a Codex account, you'll see helpful configuration tips:
+Use `ais codex` for sessions, `exec`, or `resume`. Run management commands such as `codex login`, `codex doctor`, and `codex features list` with the native CLI.
 
 ```bash
-ais add my-codex-account
-
-? Select account type: Codex
-
-📝 Codex Configuration Tips:
-   • API URL should include the full path (e.g., https://api.example.com/v1)
-   • AIS will automatically add /v1 if missing
-   • Codex uses OpenAI-compatible API format
-
-? Enter API Key: sk-xxx...
-? Enter API URL (e.g., https://api.example.com or https://api.example.com/v1): https://zone.veloera.org
+ais add dev -t codex --base-url https://gateway.example.com --model my-model --use
+ais codex
 ```
 
-**Important Notes:**
-- AIS automatically adds `/v1` to the API URL if it's missing
-- The configuration uses `wire_api = "chat"` (OpenAI-compatible format)
-- This prevents common issues like Cloudflare 400 errors
+- Leave the URL blank to use the OpenAI API. Custom providers must support the **Responses API**. AIS appends `/v1` to bare hosts and keeps existing paths. Supply the Base URL without a trailing `/responses`.
+- [Codex CLI 0.134.0 and later](https://developers.openai.com/codex/config-advanced/#profiles) load standalone `$CODEX_HOME/<name>.config.toml` profiles. `CODEX_HOME` defaults to `~/.codex`. AIS derives the name from the project path and records it in `.codex-profile`.
+- `ais codex` selects the profile automatically. Omit `-p` and `--profile`. The launcher supplies the key in the child process environment, using `AIS_USER_API_KEY` by default. No manual export is needed. Running `codex` directly uses its own defaults. Normal switches and launches leave the global `config.toml` and `auth.json` untouched.
 
-#### Using Codex with Your Project
+#### Upgrading from an earlier version
 
-After running `ais use` with a Codex account:
-
-```bash
-cd ~/my-project
-ais use my-codex-account
-
-# Output:
-# ✓ Switched to account 'my-codex-account' for current project.
-# ✓ Codex profile created: ais_my-project
-#   Use: codex --profile ais_my-project [prompt]
-```
-
-The tool creates:
-1. **Global Profile**: `~/.codex/config.toml` with your account configuration
-2. **Project Reference**: `.codex-profile` containing the profile name
-
-#### Running Codex
-
-Use Codex with the generated profile:
-
-```bash
-# In your project directory
-codex --profile ais_my-project "your prompt here"
-
-# Or use the profile name from .codex-profile
-codex --profile $(cat .codex-profile) "your prompt"
-```
-
-#### Codex Configuration Structure
-
-The generated configuration in `~/.codex/config.toml`:
-
-```toml
-# AIS Profile for project: /path/to/your/project
-[profiles.ais_my-project]
-model_provider = "ais_my-codex-account"
-
-[model_providers.ais_my-codex-account]
-name = "ais_my-codex-account"
-base_url = "https://zone.veloera.org/v1"
-wire_api = "chat"
-http_headers = { "Authorization" = "Bearer sk-xxx..." }
-```
-
-#### Switching Between Projects
-
-Each project can use a different Codex account:
-
-```bash
-# Project A
-cd ~/project-a
-ais use codex-account-1
-codex --profile ais_project-a "implement feature X"
-
-# Project B
-cd ~/project-b
-ais use codex-account-2
-codex --profile ais_project-b "fix bug Y"
-```
-
-#### Troubleshooting Codex
-
-**Error: "duplicate key" in TOML**
-- This happens if profiles weren't cleaned up properly
-- Solution: Run `ais use <account>` again to regenerate the configuration
-
-**Error: "400 Bad Request" from Cloudflare**
-- This usually means the API URL is incorrect
-- Solution: Make sure your API URL includes `/v1` or let AIS add it automatically
-- Run `ais use <account>` to regenerate with the correct configuration
-
-**Check Codex Configuration**
-```bash
-# View your Codex profile
-cat .codex-profile
-
-# Check the configuration
-grep -A 10 "$(cat .codex-profile)" ~/.codex/config.toml
-
-# Or use the doctor command
-ais doctor
-```
+1. Check `codex --version` and select your account again with `ais use -t codex`. Older `chat` and `env` accounts now generate `wire_api = "responses"`. Services that only support Chat Completions require a different endpoint.
+2. Run `ais doctor` to inspect local settings. If it finds legacy AIS entries with `wire_api = "chat"`, you can run `ais doctor --fix`. This backs up `$CODEX_HOME/config.toml` first and changes the protocol to `responses` only for recognized legacy AIS providers. It leaves manual providers and login credentials intact.
+3. Run `ais doctor` again and start `ais codex`. If you still see duplicate keys or other old settings, back up the file before reviewing it manually. **Both the original file and backups can contain plaintext keys.** Review and remove stale credentials yourself. The repair does not remove them.
 
 ### CCR (Claude Code Router) Integration
 
@@ -672,30 +593,9 @@ ais doctor
 
 #### Custom Environment Variables
 
-You can add custom environment variables when creating an account. When prompted, enter them in `KEY=VALUE` format:
+Run `ais add -t cc --advanced` and enter the variable name and value at separate prompts. Leave the next variable name blank to finish. You can also edit variables in `ais ui` and reapply the account.
 
-**Input Format:**
-```
-? Environment variable (KEY=VALUE format): CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
-✓ Added: CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
-
-📋 Current environment variables:
-   • CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
-
-? Add another environment variable? (y/N)
-```
-
-**Common Examples:**
-- `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` - Disable non-essential network traffic
-- `HTTP_PROXY=http://proxy.example.com:8080` - Set HTTP proxy
-- `HTTPS_PROXY=https://proxy.example.com:8080` - Set HTTPS proxy
-- Any other environment variables needed for your setup
-
-**Features:**
-- One-line input format (`KEY=VALUE`)
-- Real-time display of added variables
-- Press Enter without input to finish
-- Variables are automatically included in `.claude/settings.local.json`
+For example, set `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` to `1` to disable nonessential network traffic. Claude Code custom variables are stored in `.claude/settings.local.json`.
 
 ### MCP (Model Context Protocol) Integration
 
@@ -852,6 +752,7 @@ Project-level enabled servers are stored in `.ais-project-config`:
 ```json
 {
   "activeAccount": "my-account",
+  "activeAccounts": { "Claude": "my-account", "Codex": "work-codex" },
   "projectPath": "/path/to/project",
   "setAt": "2025-01-03T00:00:00.000Z",
   "enabledMcpServers": ["filesystem"]
@@ -902,7 +803,7 @@ ais add personal-claude
 ais add work-claude
 
 # Add a Codex account
-ais add codex-dev
+ais add codex-dev -t codex
 
 # Add a Droids account
 ais add droids-dev
@@ -947,11 +848,8 @@ ais paths
 
 ## Security Notes
 
-- API keys are stored locally on your machine only
-- The global configuration file contains sensitive credentials
-- Always add `.ais-project-config` to your `.gitignore`
-- Never commit account credentials to version control
-- API keys are masked when displayed (shows first and last 4 characters only)
+- `~/.ai-account-switch/config.json`, Claude Code and Droids project settings, and exported JSON may contain plaintext API keys. Use trusted projects only. Keep these files private and out of version control.
+- At a Git project root, AIS updates `.gitignore`. Verify that `.ais-project-config`, `.claude/settings.local.json`, `.codex-profile` and `.droids/config.json` are untracked. Adding ignore rules does not untrack existing files.
 
 ## Platform Compatibility
 
@@ -963,10 +861,10 @@ ais paths
 
 ## Requirements
 
-- **Node.js**: >= 16.0.0
+- **Node.js**: >= 18.0.0
 - **npm**: >= 7.0.0
 
-**Note**: This tool requires Node.js version 16 or higher (due to commander@11.x dependency). You can check your current version with:
+Check the installed versions with these commands.
 ```bash
 node --version
 npm --version
@@ -982,7 +880,9 @@ ai-agent-user-swith/
 │   └── ais.js              # Executable entry point
 ├── src/
 │   ├── index.js            # Main CLI program
-│   ├── commands.js         # Command implementations
+│   ├── commands/           # Command implementations
+│   ├── generators/         # Tool-specific configuration
+│   ├── ui/                 # Account page assets
 │   └── config.js           # Configuration manager
 ├── package.json
 ├── .gitignore
@@ -1017,37 +917,11 @@ ais add
 
 ### Claude Code uses wrong account
 
-If Claude Code is using a different account than expected:
-
-1. Run diagnostics:
-   ```bash
-   ais doctor
-   ```
-
-2. Check if global Claude config is overriding project config:
-   - If `~/.claude/settings.json` contains `env.ANTHROPIC_AUTH_TOKEN`, it may conflict
-   - **Solution**: Remove the `env` section from global config, or only keep `permissions`
-
-3. Ensure you're starting Claude Code from your project directory or subdirectory
-
-4. Regenerate project config:
-   ```bash
-   ais use <your-account-name>
-   ```
+Use `ais current cc` and `ais doctor` to confirm your selection and authentication mode. Check your shell and `~/.claude/settings.json` for conflicting credentials or URLs, especially the higher-priority `ANTHROPIC_AUTH_TOKEN`. Adjust only the conflicting settings. Run `ais use -t cc`, open a new session with `ais cc`, and verify with `/status`.
 
 ### Project config not found in subdirectory
 
-The tool should work in any subdirectory. If it doesn't:
-
-```bash
-# Make sure you're within a configured project
-cd /path/to/your/project
-ais use <account>
-
-# Then try from subdirectory
-cd src/
-ais current  # Should show your account
-```
+Check the project path with `ais status` or `ais paths`. A nested Git repository or a closer `.ais-project-config` stops the search. Run `ais use` again in the intended project.
 
 ## Contributing
 

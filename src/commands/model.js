@@ -1,506 +1,248 @@
 const chalk = require('chalk');
 const inquirer = require('inquirer');
+const { isDeepStrictEqual } = require('util');
 const ConfigManager = require('../config');
+const { MODEL_KEYS, GROUP_ENV_KEYS } = require('../constants');
+const { validateAccount } = require('../config/validate');
+const { runSwitch } = require('../config/switch-transaction');
+const ClaudeGenerator = require('../generators/claude-generator');
 
 const config = new ConfigManager();
+const isRecord = value => value && typeof value === 'object' && !Array.isArray(value);
 
-/**
- * Helper function to prompt for model group configuration
- */
-async function promptForModelGroup() {
-  console.log(chalk.cyan('\n🤖 Model Group Configuration'));
-  console.log(chalk.cyan('Configure which models to use. Leave empty to skip. (配置要使用的模型。留空则跳过。)\n'));
-
-  const modelQuestions = await inquirer.prompt([
-    {
-      type: 'input',
-      name: 'defaultModel',
-      message: 'DEFAULT_MODEL (base model, used if others are not set) (基础模型,其他模型未设置时使用):',
-      default: ''
-    },
-    {
-      type: 'input',
-      name: 'anthropicDefaultOpusModel',
-      message: 'ANTHROPIC_DEFAULT_OPUS_MODEL (leave empty to use DEFAULT_MODEL) (留空则使用 DEFAULT_MODEL):',
-      default: ''
-    },
-    {
-      type: 'input',
-      name: 'anthropicDefaultSonnetModel',
-      message: 'ANTHROPIC_DEFAULT_SONNET_MODEL (leave empty to use DEFAULT_MODEL) (留空则使用 DEFAULT_MODEL):',
-      default: ''
-    },
-    {
-      type: 'input',
-      name: 'anthropicDefaultHaikuModel',
-      message: 'ANTHROPIC_DEFAULT_HAIKU_MODEL (leave empty to use DEFAULT_MODEL) (留空则使用 DEFAULT_MODEL):',
-      default: ''
-    },
-    {
-      type: 'input',
-      name: 'claudeCodeSubagentModel',
-      message: 'CLAUDE_CODE_SUBAGENT_MODEL (leave empty to use DEFAULT_MODEL) (留空则使用 DEFAULT_MODEL):',
-      default: ''
-    },
-    {
-      type: 'input',
-      name: 'anthropicModel',
-      message: 'ANTHROPIC_MODEL (leave empty to use DEFAULT_MODEL) (留空则使用 DEFAULT_MODEL):',
-      default: ''
-    }
-  ]);
-
-  const modelConfig = {};
-
-  // Only add non-empty model configurations
-  if (modelQuestions.defaultModel.trim()) {
-    modelConfig.DEFAULT_MODEL = modelQuestions.defaultModel.trim();
+function requireTerminal() {
+  if (!process.stdin.isTTY || !process.stdout.isTTY) {
+    throw new Error('需要交互式终端 / Run this command in an interactive terminal.');
   }
-  if (modelQuestions.anthropicDefaultOpusModel.trim()) {
-    modelConfig.ANTHROPIC_DEFAULT_OPUS_MODEL = modelQuestions.anthropicDefaultOpusModel.trim();
-  }
-  if (modelQuestions.anthropicDefaultSonnetModel.trim()) {
-    modelConfig.ANTHROPIC_DEFAULT_SONNET_MODEL = modelQuestions.anthropicDefaultSonnetModel.trim();
-  }
-  if (modelQuestions.anthropicDefaultHaikuModel.trim()) {
-    modelConfig.ANTHROPIC_DEFAULT_HAIKU_MODEL = modelQuestions.anthropicDefaultHaikuModel.trim();
-  }
-  if (modelQuestions.claudeCodeSubagentModel.trim()) {
-    modelConfig.CLAUDE_CODE_SUBAGENT_MODEL = modelQuestions.claudeCodeSubagentModel.trim();
-  }
-  if (modelQuestions.anthropicModel.trim()) {
-    modelConfig.ANTHROPIC_MODEL = modelQuestions.anthropicModel.trim();
-  }
-
-  if (Object.keys(modelConfig).length > 0) {
-    console.log(chalk.green('\n✓ Model configuration:'));
-    Object.entries(modelConfig).forEach(([key, value]) => {
-      console.log(chalk.gray('   •'), chalk.cyan(`${key}=${value}`));
-    });
-    console.log('');
-  }
-
-  return modelConfig;
 }
 
-/**
- * List all model groups for current account
- */
-function listModelGroups() {
-  const projectAccount = config.getProjectAccount();
-
-  if (!projectAccount) {
-    console.log(chalk.yellow('⚠ No account set for current project.'));
-    console.log(chalk.cyan('Use "ais use <account>" to set an account first.\n'));
-    return;
+function checkName(name) {
+  if (typeof name !== 'string' || !name.trim() || /[\x00-\x1f\x7f]/.test(name) ||
+      ['__proto__', 'constructor', 'prototype'].includes(name)) {
+    throw new Error('模型组名称无效 / Invalid model group name');
   }
+}
 
-  if (!projectAccount.modelGroups || Object.keys(projectAccount.modelGroups).length === 0) {
-    console.log(chalk.yellow(`⚠ No model groups configured for account '${projectAccount.name}'.`));
-    console.log(chalk.cyan('Use "ais model add" to create a model group.\n'));
-    return;
+function modelAccount(explicitName) {
+  const project = config.getProjectAccount('Claude');
+  const name = explicitName ?? project?.name;
+  if (!name) throw new Error('未绑定 Claude Code / Select a Claude Code account → ais use -t cc');
+  const account = config.getAccount(name);
+  if (!account) throw new Error(`账号不存在 / Account not found: ${name} → ais ls -t cc`);
+  if (account.type !== 'Claude') {
+    throw new Error('仅支持 Claude Code 账号 / Select a Claude Code account → ais use -t cc');
   }
+  const groups = account.modelGroups ?? {};
+  if (!isRecord(groups) || Object.values(groups).some(group => !isRecord(group))) {
+    throw new Error('模型组数据无效 / Invalid model groups. Please check the account in ais ui.');
+  }
+  return { name, account, groups, root: project?.name === name ? project.projectRoot : null };
+}
 
-  console.log(chalk.bold(`\n📋 Model Groups for '${projectAccount.name}':\n`));
+function requireGroup(groups, name) {
+  checkName(name);
+  if (!Object.hasOwn(groups, name)) {
+    const choices = Object.keys(groups).join(', ') || 'ais model add';
+    throw new Error(`模型组不存在 / Model group not found: ${name} → ${choices}`);
+  }
+}
 
-  Object.entries(projectAccount.modelGroups).forEach(([groupName, groupConfig]) => {
-    const isActive = projectAccount.activeModelGroup === groupName;
-    const marker = isActive ? chalk.green('● ') : '  ';
-    const nameDisplay = isActive ? chalk.green.bold(groupName) : chalk.cyan(groupName);
+function displayField(key, value) {
+  // Imported groups can carry arbitrary extra fields, including credentials.
+  if (![...MODEL_KEYS, ...GROUP_ENV_KEYS].includes(key)) return '******';
+  return typeof value === 'string' || typeof value === 'number' ? value : '(invalid)';
+}
 
-    console.log(`${marker}${nameDisplay}`);
-    if (Object.keys(groupConfig).length > 0) {
-      Object.entries(groupConfig).forEach(([key, value]) => {
-        console.log(`   ${chalk.cyan(key + ':')} ${value}`);
-      });
-    } else {
-      console.log(`   ${chalk.gray('(empty configuration)')}`);
+function printGroup(name, account) {
+  const active = account.activeModelGroup === name;
+  console.log(active ? chalk.green.bold(`● ${name} (当前 / active)`) : chalk.cyan(name));
+  const fields = Object.entries(account.modelGroups[name]);
+  if (!fields.length) console.log(chalk.gray('  空配置 / Empty group'));
+  for (const [key, value] of fields) {
+    console.log(`  ${chalk.cyan(key)}: ${displayField(key, value)}`);
+  }
+}
+
+function saveModels(scope, groups, activeModelGroup, apply = true) {
+  const { name, account, root } = scope;
+  // A prompt or provider request may have outlived a concurrent Web UI edit.
+  const previousAccount = root && config.getProjectAccount('Claude');
+  if (!isDeepStrictEqual(config.getAccount(name), account) ||
+      (root && previousAccount?.name !== name)) {
+    throw new Error('账号已变化，请重试 / Account changed. Please retry.');
+  }
+  const next = { ...account, modelGroups: groups, activeModelGroup };
+  validateAccount(next, root);
+  if (activeModelGroup) {
+    requireGroup(groups, activeModelGroup);
+    const group = groups[activeModelGroup];
+    if (MODEL_KEYS.some(key => group[key] !== undefined &&
+        (typeof group[key] !== 'string' || /[\r\n\0]/.test(group[key])))) {
+      throw new Error('模型名无效 / Model names must be single-line strings.');
     }
-    console.log('');
+  }
+  // A model change does not select another account or touch MCP. Revert the
+  // local settings if the global account store cannot be updated.
+  runSwitch(write => {
+    if (apply && root) {
+      const generator = new ClaudeGenerator(root);
+      write([generator.claudeConfigFile], () => generator.generateModels(next));
+    }
+    if (!isDeepStrictEqual(account, next)) {
+      write([config.getConfigPaths().global], () => config.addAccount(name, next));
+    }
+    return true;
   });
-
-  if (projectAccount.activeModelGroup) {
-    console.log(chalk.green(`✓ Active model group: ${projectAccount.activeModelGroup}\n`));
+  if (apply && root && config.getProjectStatus().staleAccounts?.Claude) {
+    console.warn(chalk.yellow(`其他账号设置仍待应用 / Reapply remaining changes → ais use ${account.id}`));
   }
 }
 
-/**
- * Add a new model group
- */
+async function promptForModelGroup() {
+  requireTerminal();
+  console.log(chalk.cyan('模型配置 / Models · 留空使用 DEFAULT_MODEL / Leave blank to inherit'));
+  const fields = await inquirer.prompt(MODEL_KEYS.map(name => ({
+    name, message: name, type: 'input', filter: value => value.trim()
+  })));
+  return Object.fromEntries(Object.entries(fields).filter(([, value]) => value));
+}
+
+function listModelGroups() {
+  const { name, account, groups } = modelAccount();
+  console.log(chalk.bold(`Claude Code · ${name}`));
+  const names = Object.keys(groups);
+  if (!names.length) console.log(chalk.yellow('暂无模型组 / No model groups → ais model add'));
+  for (const group of names) printGroup(group, account);
+}
+
+function showModelGroup(name) {
+  const { account, groups } = modelAccount();
+  name ??= account.activeModelGroup;
+  if (!name) throw new Error('暂无当前模型组 / No active group → ais model list');
+  requireGroup(groups, name);
+  printGroup(name, account);
+}
+
+async function confirm(message) {
+  const { ok } = await inquirer.prompt([{ type: 'confirm', name: 'ok', message, default: false }]);
+  return ok;
+}
+
 async function addModelGroup(name) {
-  const projectAccount = config.getProjectAccount();
-
-  if (!projectAccount) {
-    console.log(chalk.yellow('⚠ No account set for current project.'));
-    console.log(chalk.cyan('Use "ais use <account>" to set an account first.\n'));
+  const scope = modelAccount();
+  requireTerminal();
+  if (name === undefined) {
+    const answer = await inquirer.prompt([{
+      type: 'input', name: 'groupName', message: '模型组名称 / Model group name',
+      validate: value => !!value.trim() || '请输入名称 / Name required'
+    }]);
+    name = answer.groupName;
+  }
+  name = name.trim();
+  checkName(name);
+  const { groups, account } = scope;
+  if (Object.hasOwn(groups, name) && !await confirm(`覆盖模型组 / Overwrite group ${name}?`)) return;
+  const group = await promptForModelGroup();
+  if (!Object.keys(group).length) {
+    console.log(chalk.yellow('未输入模型，已取消 / No models entered. Nothing changed.'));
     return;
   }
-
-  // Prompt for group name if not provided
-  if (!name) {
-    const answers = await inquirer.prompt([
-      {
-        type: 'input',
-        name: 'groupName',
-        message: 'Enter model group name (请输入模型组名称):',
-        validate: (input) => input.trim() !== '' || 'Group name is required (模型组名称不能为空)'
-      }
-    ]);
-    name = answers.groupName;
-  }
-
-  // Check if group already exists
-  if (projectAccount.modelGroups && projectAccount.modelGroups[name]) {
-    const { overwrite } = await inquirer.prompt([
-      {
-        type: 'confirm',
-        name: 'overwrite',
-        message: `Model group '${name}' already exists. Overwrite? (模型组 '${name}' 已存在。是否覆盖?)`,
-        default: false
-      }
-    ]);
-
-    if (!overwrite) {
-      console.log(chalk.yellow('Operation cancelled. (操作已取消。)'));
-      return;
-    }
-  }
-
-  // Prompt for model configuration
-  const modelGroupConfig = await promptForModelGroup();
-
-  if (Object.keys(modelGroupConfig).length === 0) {
-    console.log(chalk.yellow('⚠ No configuration provided. Model group not created.'));
-    return;
-  }
-
-  // Add the model group to the account
-  const account = config.getAccount(projectAccount.name);
-  if (!account.modelGroups) {
-    account.modelGroups = {};
-  }
-  account.modelGroups[name] = modelGroupConfig;
-
-  // Set as active if it's the first group
-  if (!account.activeModelGroup) {
-    account.activeModelGroup = name;
-  }
-
-  config.addAccount(projectAccount.name, account);
-  console.log(chalk.green(`✓ Model group '${name}' added successfully!`));
-
-  // Ask if user wants to activate this group
-  if (account.activeModelGroup !== name) {
-    const { activate } = await inquirer.prompt([
-      {
-        type: 'confirm',
-        name: 'activate',
-        message: `Set '${name}' as active model group? (将 '${name}' 设为活动模型组?)`,
-        default: false
-      }
-    ]);
-
-    if (activate) {
-      account.activeModelGroup = name;
-      config.addAccount(projectAccount.name, account);
-
-      // Regenerate Claude config with new active group
-      config.setProjectAccount(projectAccount.name);
-      console.log(chalk.green(`✓ Switched to model group '${name}' and updated Claude configuration.`));
-    }
-  } else {
-    // Regenerate Claude config
-    config.setProjectAccount(projectAccount.name);
-    console.log(chalk.green(`✓ Updated Claude configuration with active group '${name}'.`));
-  }
+  const current = account.activeModelGroup;
+  const activate = !current || !Object.hasOwn(groups, current) || current === name || await confirm(`设为当前模型组 / Activate ${name}?`);
+  saveModels(scope, { ...groups, [name]: group }, activate ? name : current, activate);
+  console.log(chalk.green(`✓ 模型组已保存 / Saved: ${name}${activate ? ' (active)' : ''}`));
 }
 
-/**
- * Switch to a different model group
- */
 async function useModelGroup(name) {
-  const projectAccount = config.getProjectAccount();
-
-  if (!projectAccount) {
-    console.log(chalk.yellow('⚠ No account set for current project.'));
-    console.log(chalk.cyan('Use "ais use <account>" to set an account first.\n'));
-    return;
-  }
-
-  if (!projectAccount.modelGroups || Object.keys(projectAccount.modelGroups).length === 0) {
-    console.log(chalk.yellow(`⚠ No model groups configured for account '${projectAccount.name}'.`));
-    console.log(chalk.cyan('Use "ais model add" to create a model group first.\n'));
-    return;
-  }
-
-  if (!projectAccount.modelGroups[name]) {
-    console.log(chalk.red(`✗ Model group '${name}' not found.`));
-    console.log(chalk.yellow('Available groups:'), Object.keys(projectAccount.modelGroups).join(', '));
-    return;
-  }
-
-  // Update active model group
-  const account = config.getAccount(projectAccount.name);
-  account.activeModelGroup = name;
-  config.addAccount(projectAccount.name, account);
-
-  // Regenerate Claude config with new active group
-  config.setProjectAccount(projectAccount.name);
-
-  console.log(chalk.green(`✓ Switched to model group '${name}'.`));
-  console.log(chalk.cyan('✓ Claude configuration updated.\n'));
+  const scope = modelAccount();
+  requireGroup(scope.groups, name);
+  saveModels(scope, scope.groups, name);
+  console.log(chalk.green(`✓ 已切换模型组 / Active model group: ${name} · ${scope.name}`));
 }
 
-/**
- * Remove a model group
- */
 async function removeModelGroup(name) {
-  const projectAccount = config.getProjectAccount();
-
-  if (!projectAccount) {
-    console.log(chalk.yellow('⚠ No account set for current project.'));
-    console.log(chalk.cyan('Use "ais use <account>" to set an account first.\n'));
-    return;
+  const scope = modelAccount();
+  const { account, groups } = scope;
+  if (!Object.keys(groups).length) throw new Error('暂无模型组 / No model groups → ais model add');
+  if (name !== undefined) requireGroup(groups, name);
+  requireTerminal();
+  if (name === undefined) {
+    const answer = await inquirer.prompt([{
+      type: 'list', name: 'groupName', message: '选择要删除的模型组 / Model group to remove',
+      choices: Object.keys(groups)
+    }]);
+    name = answer.groupName;
   }
-
-  if (!projectAccount.modelGroups || Object.keys(projectAccount.modelGroups).length === 0) {
-    console.log(chalk.yellow(`⚠ No model groups configured for account '${projectAccount.name}'.`));
-    return;
-  }
-
-  // Prompt for group name if not provided
-  if (!name) {
-    const groupNames = Object.keys(projectAccount.modelGroups);
-    const answers = await inquirer.prompt([
-      {
-        type: 'list',
-        name: 'groupName',
-        message: 'Select a model group to remove (请选择要删除的模型组):',
-        choices: groupNames
-      }
-    ]);
-    name = answers.groupName;
-  }
-
-  if (!projectAccount.modelGroups[name]) {
-    console.log(chalk.red(`✗ Model group '${name}' not found.`));
-    return;
-  }
-
-  const { confirm } = await inquirer.prompt([
-    {
-      type: 'confirm',
-      name: 'confirm',
-      message: `Are you sure you want to remove model group '${name}'? (确定要删除模型组 '${name}' 吗?)`,
-      default: false
-    }
-  ]);
-
-  if (!confirm) {
-    console.log(chalk.yellow('Operation cancelled. (操作已取消。)'));
-    return;
-  }
-
-  // Remove the model group
-  const account = config.getAccount(projectAccount.name);
-  delete account.modelGroups[name];
-
-  // Update active group if needed
-  if (account.activeModelGroup === name) {
-    const remainingGroups = Object.keys(account.modelGroups);
-    account.activeModelGroup = remainingGroups.length > 0 ? remainingGroups[0] : null;
-
-    if (account.activeModelGroup) {
-      console.log(chalk.cyan(`✓ Switched active group to '${account.activeModelGroup}'.`));
-    } else {
-      console.log(chalk.yellow('⚠ No model groups remaining.'));
-    }
-  }
-
-  config.addAccount(projectAccount.name, account);
-
-  // Regenerate Claude config
-  config.setProjectAccount(projectAccount.name);
-
-  console.log(chalk.green(`✓ Model group '${name}' removed successfully.`));
+  requireGroup(groups, name);
+  if (!await confirm(`删除模型组 / Remove group ${name}?`)) return;
+  const remaining = { ...groups };
+  delete remaining[name];
+  const active = account.activeModelGroup === name;
+  const next = active ? Object.keys(remaining)[0] || null : account.activeModelGroup;
+  saveModels(scope, remaining, next, active);
+  console.log(chalk.green(`✓ 已删除 / Removed: ${name}`));
+  if (active) console.log(chalk.cyan(`当前模型组 / Active: ${next || '(none)'}`));
 }
 
-/**
- * Refresh preset model groups to the latest models.
- * Resolves $latest/$haiku via the provider's /v1/models with the account's
- * API key (falls back to registry/built-in recommendations when offline),
- * shows a diff and applies it only after confirmation.
- */
 async function refreshModelGroups(name, options = {}) {
-  const { findPresetByApiUrl, ensureFreshPresets } = require('../presets');
+  const { effectivePresets, ensureFreshPresets } = require('../presets');
   const { resolvePresetModels, materializeGroups } = require('../model-discovery');
-
-  const projectAccount = config.getProjectAccount();
-  let accountName = name;
-  if (!accountName) {
-    if (!projectAccount) {
-      console.log(chalk.yellow('⚠ No account set for current project.'));
-      console.log(chalk.cyan('Use "ais use <account>" to set an account first, or "ais model refresh <account>".\n'));
-      return;
-    }
-    accountName = projectAccount.name;
-  }
-
-  const account = config.getAccount(accountName);
-  if (!account) {
-    console.log(chalk.red(`✗ Account '${accountName}' not found.`));
-    return;
-  }
+  const scope = modelAccount(name);
+  const { account, name: accountName } = scope;
+  validateAccount(account, scope.root);
 
   // Best-effort remote registry refresh; silently continues offline.
   await ensureFreshPresets();
 
-  const preset = findPresetByApiUrl(account.apiUrl);
+  // The display lookup has already replaced $latest/$haiku with fallbacks.
+  // Match by endpoint on the raw presets so live discovery can still win.
+  const baseUrl = typeof account.apiUrl === 'string' && account.apiUrl.replace(/\/+$/, '');
+  const preset = baseUrl && effectivePresets().find(item => item.apiUrl === baseUrl);
   if (!preset) {
-    console.log(chalk.yellow(`⚠ Account '${accountName}' does not use a preset provider (apiUrl not matched).`));
-    console.log(chalk.cyan('Use "ais model add" to configure models manually.\n'));
-    return;
+    throw new Error('未匹配预设提供商 / Not a preset account. Use ais model add.');
   }
 
   console.log(chalk.bold.cyan(`\n🔄 Refresh models — '${accountName}' (${preset.name})`));
-  const { values, source, reason } = await resolvePresetModels(preset, account.apiKey);
+  const { values, source } = await resolvePresetModels(preset, account.apiKey, {
+    apiUrl: baseUrl, authMode: account.authMode
+  });
   if (source === 'live') {
     console.log(chalk.green(`✓ Live model list fetched from provider (实时获取模型列表成功)`));
   } else {
-    console.log(chalk.yellow(`⚠ Live fetch unavailable (${reason}) — using registry/built-in recommendations.`));
+    console.log(chalk.yellow('⚠ 使用预设推荐值 / Using registry or built-in recommendations.'));
     console.log(chalk.gray('  You can retry later or edit manually via "ais model add".'));
   }
 
   const proposed = materializeGroups(preset, values);
-  const existing = account.modelGroups || {};
-  const diffLines = [];
-  const groupUpdates = [];
-
-  Object.entries(proposed).forEach(([groupName, group]) => {
-    const currentConfig = existing[groupName];
-    if (!currentConfig) {
-      groupUpdates.push({ groupName, config: { ...group.config }, isNew: true });
-      diffLines.push({ group: groupName, lines: Object.entries(group.config).map(([k, v]) => `    + ${k} = ${v}`) });
-      return;
+  const groups = { ...scope.groups };
+  for (const [groupName, { config: fields }] of Object.entries(proposed)) {
+    checkName(groupName);
+    const current = Object.hasOwn(groups, groupName) ? groups[groupName] : {};
+    const changes = Object.entries(fields).filter(([key, value]) => current[key] !== value);
+    if (!changes.length) continue;
+    console.log(chalk.cyan(`  ${groupName}`));
+    for (const [key, value] of changes) {
+      const from = current[key] === undefined ? '(unset)' : displayField(key, current[key]);
+      console.log(`    ${key}: ${from} → ${displayField(key, value)}`);
     }
-    const changes = {};
-    Object.entries(group.config).forEach(([k, v]) => {
-      if (currentConfig[k] !== v) {
-        changes[k] = v;
-        const from = currentConfig[k] === undefined ? '(unset)' : currentConfig[k];
-        diffLines.push({ group: groupName, lines: [`    ${k}: ${from} → ${v}`] });
-      }
-    });
-    if (Object.keys(changes).length > 0) groupUpdates.push({ groupName, config: changes, isNew: false });
-  });
-
-  if (groupUpdates.length === 0) {
-    console.log(chalk.green('\n✓ Already up to date — no model changes (模型配置已是最新,无需更改).\n'));
+    groups[groupName] = { ...current, ...fields };
+  }
+  if (isDeepStrictEqual(groups, scope.groups)) {
+    console.log(chalk.green('✓ 模型配置已是最新 / Already up to date.'));
     return;
   }
 
-  diffLines.forEach((d) => {
-    console.log(chalk.cyan(`  ${d.group}:`));
-    d.lines.forEach((l) => console.log(l));
-  });
-  console.log('');
-
-  let confirmed = false;
-  if (options.yes) {
-    confirmed = true;
-  } else if (!process.stdin.isTTY) {
-    // Prompting with a closed stdin makes inquirer throw asynchronously —
-    // bail out instead (same pattern as migration.js).
-    console.log(chalk.yellow('Non-interactive terminal — nothing changed. Re-run in a TTY or pass --yes.'));
-    console.log(chalk.yellow('非交互终端,未做任何更改。请在终端中运行或使用 --yes。'));
-    return;
-  } else {
-    try {
-      const { ok } = await inquirer.prompt([
-        {
-          type: 'confirm',
-          name: 'ok',
-          message: `Apply these updates to account '${accountName}'? (应用以上更新到账号 '${accountName}'?)`,
-          default: false
-        }
-      ]);
-      confirmed = ok;
-    } catch {
-      // Ctrl+C / EOF — treat as cancel
-      console.log(chalk.yellow('Operation cancelled. (操作已取消。)'));
-      return;
+  if (!options.yes) {
+    if (!process.stdin.isTTY || !process.stdout.isTTY) {
+      throw new Error('未应用变更 / Nothing changed. Run interactively or pass --yes.');
     }
-  }
-  if (!confirmed) {
-    console.log(chalk.yellow('Operation cancelled. (操作已取消。)'));
-    return;
+    if (!await confirm(`应用到账号 / Apply changes to ${accountName}?`)) return;
   }
 
-  const updated = config.getAccount(accountName);
-  updated.modelGroups = updated.modelGroups || {};
-  groupUpdates.forEach(({ groupName, config: cfg }) => {
-    // Preset keys overwrite; user-added keys in the group are preserved.
-    updated.modelGroups[groupName] = { ...(updated.modelGroups[groupName] || {}), ...cfg };
-  });
-  if (!updated.activeModelGroup) updated.activeModelGroup = preset.defaultActiveGroup;
-  config.addAccount(accountName, updated);
-
-  // Regenerate Claude config when the refreshed account is the project account.
-  if (!name || (projectAccount && projectAccount.name === accountName)) {
-    config.setProjectAccount(accountName);
-    console.log(chalk.green(`✓ Models refreshed and Claude configuration regenerated.`));
-  } else {
-    console.log(chalk.green(`✓ Models refreshed for account '${accountName}'.`));
-  }
-  console.log('');
-}
-
-/**
- * Show model group configuration
- */
-function showModelGroup(name) {
-  const projectAccount = config.getProjectAccount();
-
-  if (!projectAccount) {
-    console.log(chalk.yellow('⚠ No account set for current project.'));
-    console.log(chalk.cyan('Use "ais use <account>" to set an account first.\n'));
-    return;
-  }
-
-  if (!projectAccount.modelGroups || Object.keys(projectAccount.modelGroups).length === 0) {
-    console.log(chalk.yellow(`⚠ No model groups configured for account '${projectAccount.name}'.`));
-    return;
-  }
-
-  // Show active group if no name provided
-  if (!name) {
-    if (!projectAccount.activeModelGroup) {
-      console.log(chalk.yellow('⚠ No active model group.'));
-      return;
-    }
-    name = projectAccount.activeModelGroup;
-  }
-
-  if (!projectAccount.modelGroups[name]) {
-    console.log(chalk.red(`✗ Model group '${name}' not found.`));
-    console.log(chalk.yellow('Available groups:'), Object.keys(projectAccount.modelGroups).join(', '));
-    return;
-  }
-
-  const isActive = projectAccount.activeModelGroup === name;
-  const activeMarker = isActive ? chalk.green(' (active)') : '';
-
-  console.log(chalk.bold(`\n📋 Model Group: ${chalk.cyan(name)}${activeMarker}\n`));
-
-  const groupConfig = projectAccount.modelGroups[name];
-  if (Object.keys(groupConfig).length === 0) {
-    console.log(chalk.gray('  (empty configuration)\n'));
-  } else {
-    Object.entries(groupConfig).forEach(([key, value]) => {
-      console.log(`  ${chalk.cyan(key)}: ${value}`);
-    });
-    console.log('');
-  }
+  const active = account.activeModelGroup || preset.defaultActiveGroup;
+  const apply = active !== account.activeModelGroup || groups[active] !== scope.groups[active];
+  saveModels(scope, groups, active, apply);
+  console.log(chalk.green(`✓ 模型组已刷新 / Refreshed: ${accountName}`));
 }
 
 module.exports = {

@@ -9,6 +9,9 @@ const DroidsAccountStrategy = require('./droids-account');
 const { ACCOUNT_TYPES } = require('../constants');
 
 function createAccountStrategy(accountType) {
+  if (require('../agents').agentFor(accountType)) {
+    throw new Error(`${accountType} uses a launcher / 请使用对应的 Agent 启动器`);
+  }
   const strategies = {
     [ACCOUNT_TYPES.CLAUDE]: ClaudeAccountStrategy,
     [ACCOUNT_TYPES.CODEX]: CodexAccountStrategy,

@@ -28,6 +28,9 @@ assert.strictEqual(pickModel(['m-1', 'm-1-preview'], { match: '^m-[0-9.]+$', exc
 // previous with a single candidate falls back to it
 assert.strictEqual(pickModel(['glm-5.2'], { match: '^glm-[0-9.]+$', previous: true }), 'glm-5.2');
 
+assert.deepStrictEqual(versionTuple('latest'), []);
+assert.strictEqual(pickModel(['m-2', 'm-2', 'm-1', 'm-latest'], { match: '^m-', previous: true }), 'm-1');
+
 // --- fetch shapes (injected fetch) ---
 const openAI = { data: [{ id: 'glm-5.2' }, { id: 'glm-5' }] };
 const anthropic = { data: [{ id: 'glm-5.2', display_name: 'GLM' }], has_more: false };
@@ -105,6 +108,44 @@ const okFetch = (payload) => async (url, opts) => {
   assert.strictEqual(down.source, 'fallback');
   assert.strictEqual(down.values.latest, 'glm-5.2[1m]');
   assert.strictEqual(down.values.haiku, 'glm-5');
+
+  // The discovery endpoint may have a different path on the same provider,
+  // but it must not collect credentials for another provider or tenant.
+  const withBase = { ...preset, apiUrl: 'https://x.example:443/anthropic' };
+  let requests = 0;
+  const fetchImpl = async (url, options) => {
+    requests++;
+    assert.strictEqual(options.redirect, 'error');
+    return okFetch(openAI)(url, options);
+  };
+  assert.strictEqual((await resolvePresetModels(withBase, 'sk-test', { fetchImpl })).source, 'live');
+  for (const modelsUrl of [
+    'https://other.example/v1/models', 'https://x.example:444/v1/models',
+    'http://x.example/v1/models', 'https://user@x.example/v1/models', 'invalid'
+  ]) {
+    const changed = { ...withBase, discovery: { ...withBase.discovery, modelsUrl } };
+    const result = await resolvePresetModels(changed, 'sk-test', { fetchImpl });
+    assert.strictEqual(result.source, 'fallback');
+    assert.deepStrictEqual(result.values, withBase.discovery.fallback);
+  }
+  const otherTenant = await resolvePresetModels(withBase, 'sk-test', {
+    fetchImpl, apiUrl: 'https://x.example:443/another-tenant'
+  });
+  assert.strictEqual(otherTenant.source, 'fallback');
+  assert.strictEqual(requests, 1, 'never send a key on URL mismatch');
+
+  // Never include raw fetch errors, provider response bodies or credentials in diagnostics.
+  for (const failure of [
+    async () => { throw new Error('Bearer secret-key'); },
+    async () => ({ ok: true, text: async () => 'secret-key is not JSON' }),
+    async () => ({ ok: true, redirected: true, text: async () => '["glm-9.9"]' })
+  ]) {
+    await assert.rejects(fetchAvailableModels(disc, 'secret-key', { fetchImpl: failure }),
+      err => !err.message.includes('secret-key'));
+    const result = await resolvePresetModels(withBase, 'secret-key', { fetchImpl: failure });
+    assert.strictEqual(result.source, 'fallback');
+    assert.ok(!result.reason.includes('secret-key'));
+  }
 
   assert.strictEqual((await resolvePresetModels(preset, '')).source, 'fallback', 'no key → fallback');
   const none = await resolvePresetModels({ modelGroups: {} }, 'sk');

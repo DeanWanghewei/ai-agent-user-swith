@@ -1,13 +1,20 @@
 {
     "name": "ai-account-switch",
     "version": "1.14.2",
-    "description": "A cross-platform CLI tool to manage and switch Claude/Codex/Droids account configurations",
+    "description": "Project-level account switching for Codex, Claude Code, Gemini, Qwen, OpenCode, Kimi and other AI coding agents",
+    "files": [
+        "bin/",
+        "src/",
+        "presets.registry.json",
+        "README_EN.md"
+    ],
     "main": "src/index.js",
     "bin": {
         "ais": "./bin/ais.js"
     },
     "scripts": {
         "test": "node --test tests/*.test.js",
+        "test:native": "node --test tests/native-smoke.js tests/native-agents.js",
         "link": "npm link"
     },
     "keywords": [
@@ -15,6 +22,10 @@
         "claude",
         "codex",
         "droids",
+        "gemini-cli",
+        "opencode",
+        "qwen-code",
+        "copilot-cli",
         "account",
         "switch",
         "cross-platform",
@@ -28,9 +39,11 @@
         "access": "public"
     },
     "dependencies": {
-        "commander": "^11.0.0",
         "chalk": "^4.1.2",
-        "inquirer": "^8.2.5"
+        "commander": "^11.0.0",
+        "cross-spawn": "^7.1.2",
+        "inquirer": "^8.2.5",
+        "which": "^2.0.2"
     },
     "engines": {
         "node": ">=18.0.0"

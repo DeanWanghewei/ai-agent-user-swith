@@ -2,11 +2,16 @@
 
 const { program } = require('commander');
 const chalk = require('chalk');
+const { agents, agentCommand } = require('./agents');
+const { clients, toolName } = require('./config/tools');
+const { listAgents } = require('./commands/agents');
+const { launch } = require('./commands/launch');
 const {
   addAccount,
   listAccounts,
   useAccount,
   showInfo,
+  showStatus,
   removeAccount,
   showCurrent,
   showPaths,
@@ -44,32 +49,67 @@ const packageJson = require('../package.json');
 
 program
   .name('ais')
-  .description('AI Account Switch - Manage and switch Claude/Codex/Droids account configurations (AI 账号切换 - 管理和切换 Claude/Codex/Droids 账号配置)')
-  .version(packageJson.version);
+  .description('AI Account Switch · 按项目管理 Codex、Claude Code、Gemini、OpenCode 等 Agent 账号')
+  .version(packageJson.version)
+  .showSuggestionAfterError()
+  .addHelpText('after', `
+快速开始 / Quick start
+  ais agents --installed
+  ais add work -t codex --use
+  ais add team -t cc --use
+  ais status
+  ais codex exec "Review this change"
+  ais cc -p "Summarize this project"
 
-// Add account command
-program
-  .command('add [name]')
-  .description('Add a new account configuration (添加新账号配置)')
+直接运行 ais 打开菜单。Run ais <command> --help for options.`);
+
+program.command('agents').alias('tools')
+  .description('列出支持的 Agent，检查本机安装 / List supported agents and local CLIs')
+  .option('--installed', '仅显示 PATH 中的工具 / Only installed clients')
+  .option('--json', '输出 JSON / Output JSON')
+  .action(listAgents);
+
+const toolHelp = 'codex, cc, gemini, qwen, opencode, kimi, copilot, … → ais agents';
+program.command('add [name]')
+  .description('添加账号 / Add an account')
+  .option('-t, --type <tool>', toolHelp)
+  .option('--base-url <url>', '自定义 API 地址 / Base URL')
+  .option('--model <model>', '默认模型 / Default model')
+  .option('--auth-mode <mode>', 'Claude Code: apiKey | token')
+  .option('--from <name-or-id>', '复用 OpenAI 兼容账号的密钥和原地址 / Copy key and endpoint to another client')
+  .option('--key-stdin', '从管道读取密钥 / Read a key from stdin, requires name and -t')
+  .option('--use', '保存后选用于当前项目 / Apply to this project')
+  .option('--advanced', '邮箱、描述、环境变量与模型组 / Advanced prompts')
   .action(addAccount);
 
-// List accounts command
-program
-  .command('list')
-  .alias('ls')
-  .description('List all available accounts (列出所有可用账号)')
+program.command('list').alias('ls')
+  .description('列出账号，标记本项目已选账号 / List accounts')
+  .option('-t, --type <tool>', toolHelp)
   .action(listAccounts);
 
-// Use account command
-program
-  .command('use [name-or-id]')
-  .description('Set the account to use for the current project by name or ID (通过名称或ID设置当前项目使用的账号)')
+program.command('use [name-or-id]')
+  .description('为当前项目切换账号 / Switch a project account')
+  .option('-t, --type <tool>', toolHelp)
   .action(useAccount);
 
-// Show info command
-program
-  .command('info')
-  .description('Show current project\'s account information (显示当前项目的账号信息)')
+program.command('status')
+  .description('查看各工具绑定及启动命令 / Show project bindings')
+  .option('--json', '输出无密钥的项目状态 / Print project state as JSON')
+  .action(showStatus);
+
+program.command('codex [args...]')
+  .description('启动 Codex CLI，透传原生参数 / Launch Codex CLI');
+program.command('cc [args...]').alias('claude')
+  .description('启动 Claude Code，透传原生参数 / Launch Claude Code');
+
+for (const agent of agents) {
+  program.command(agent.command + ' [args...]')
+    .aliases(agent.aliases)
+    .description(`启动 / Launch ${agent.name}`);
+}
+
+program.command('info [tool]')
+  .description('查看账号详情 / Show account details [tool]')
   .action(showInfo);
 
 // Remove account command
@@ -81,8 +121,8 @@ program
 
 // Show current account command
 program
-  .command('current')
-  .description('Show the current account for this project (显示当前项目的账号)')
+  .command('current [tool]')
+  .description('显示指定工具或最近使用的账号 / Current account [tool]')
   .action(showCurrent);
 
 // Show configuration paths
@@ -100,13 +140,15 @@ program
 // Diagnostic command
 program
   .command('doctor')
-  .description('Diagnose Claude Code configuration issues (诊断 Claude Code 配置问题)')
+  .description('本地检查项目配置与 CLI 版本 / Local diagnostics')
+  .option('--fix', '备份并修复旧 AIS Codex chat 配置 / Back up and repair legacy AIS providers')
   .action(doctor);
 
 // Web UI command
 program
   .command('ui')
   .description('Start web-based account manager UI (启动基于 Web 的账号管理界面)')
+  .option('--no-open', '不自动打开浏览器 / Do not open browser')
   .action(startUI);
 
 // Model management commands
@@ -257,85 +299,55 @@ envCommand
   .option('-l, --level <level>', 'Configuration level: project or user (default: user) (配置级别: project 或 user,默认: user)')
   .action(editEnv);
 
-// Help command
-program
-  .command('help')
-  .description('Display help information (显示帮助信息)')
-  .action(() => {
-    console.log(chalk.bold.cyan('\n🤖 AI Account Switch (ais) - Help (帮助)\n'));
-    console.log(chalk.bold('USAGE (用法):'));
-    console.log('  ais <command> [options]\n');
-
-    console.log(chalk.bold('COMMANDS (命令):'));
-    console.log('  add [name]             Add a new account configuration (with custom env vars) (添加新账号配置,支持自定义环境变量)');
-    console.log('  list, ls               List all available accounts with IDs (列出所有可用账号及其ID)');
-    console.log('  use [name-or-id]       Set the account for current project by name or ID (通过名称或ID设置当前项目使用的账号)');
-    console.log('  info                   Show current project\'s account info (显示当前项目的账号信息)');
-    console.log('  current                Show current account name (显示当前账号名称)');
-    console.log('  remove, rm [name-or-id] Remove an account by name or ID (通过名称或ID删除账号)');
-    console.log('  paths                  Show configuration file paths (显示配置文件路径)');
-    console.log('  doctor                 Diagnose Claude Code configuration issues (诊断 Claude Code 配置问题)');
-    console.log('  export <name-or-id>    Export account as JSON by name or ID (通过名称或ID导出账号为 JSON)');
-    console.log('  ui                     Start web-based account manager UI (启动基于 Web 的账号管理界面)');
-    console.log('  model                  Manage model groups (管理模型组)');
-    console.log('  mcp                    Manage MCP servers (管理 MCP 服务器)');
-    console.log('  env                    Manage Claude environment variables (管理 Claude 环境变量)');
-    console.log('  help                   Display this help message (显示此帮助信息)');
-    console.log('  version                Show version number (显示版本号)\n');
-
-    console.log(chalk.bold('EXAMPLES (示例):'));
-    console.log(chalk.gray('  # Add a new account interactively (交互式添加新账号)'));
-    console.log('  ais add\n');
-    console.log(chalk.gray('  # Add a new account with a name (添加带名称的新账号)'));
-    console.log('  ais add my-claude-account\n');
-    console.log(chalk.gray('  # List all accounts with IDs (列出所有账号及其ID)'));
-    console.log('  ais list\n');
-    console.log(chalk.gray('  # Use an account by name (通过名称使用账号)'));
-    console.log('  ais use my-claude-account\n');
-    console.log(chalk.gray('  # Use an account by ID (通过ID使用账号)'));
-    console.log('  ais use 1\n');
-    console.log(chalk.gray('  # Show current project info (显示当前项目信息)'));
-    console.log('  ais info\n');
-    console.log(chalk.gray('  # Diagnose configuration issues (诊断配置问题)'));
-    console.log('  ais doctor\n');
-    console.log(chalk.gray('  # Remove an account by name or ID (通过名称或ID删除账号)'));
-    console.log('  ais remove my-old-account');
-    console.log('  ais remove 2\n');
-    console.log(chalk.gray('  # Start web UI for managing accounts (启动 Web 界面管理账号)'));
-    console.log('  ais ui\n');
-
-    console.log(chalk.bold('FEATURES (功能特性):'));
-    console.log('  • Custom environment variables support (支持自定义环境变量)');
-    console.log('  • Automatic Claude Code .claude/settings.local.json generation (自动生成 Claude Code .claude/settings.local.json)');
-    console.log('  • Smart directory detection (works in any subdirectory) (智能目录检测,在任何子目录中都能工作)');
-    console.log('  • Configuration diagnostics with doctor command (使用 doctor 命令诊断配置问题)\n');
-
-    console.log(chalk.bold('CONFIGURATION (配置):'));
-    console.log('  Global config (全局配置): ~/.ai-account-switch/config.json');
-    console.log('  Project config (项目配置): ./.ais-project-config');
-    console.log('  Claude config (Claude 配置): ./.claude/settings.local.json\n');
-
-    console.log(chalk.bold('CROSS-PLATFORM (跨平台):'));
-    console.log('  Works on macOS, Linux, and Windows (支持 macOS、Linux 和 Windows)');
-    console.log('  Account data is stored in your user home directory (账号数据存储在用户主目录中)\n');
-  });
-
-// Run one-time opt-in upgrade migration before executing the command.
-// maybeRunMigration is a no-op when stdout is not a TTY (piped / non-interactive),
-// and never modifies accounts without explicit user consent.
-const { maybeRunMigration } = require('./migration');
-(async () => {
-  try {
-    await maybeRunMigration();
-  } catch (err) {
-    // Migration must never block normal CLI usage.
-    console.error(chalk.yellow(`⚠ Migration check skipped: ${err.message}`));
+async function menu() {
+  const { activeAccounts, staleAccounts } = showStatus();
+  const config = new (require('./config'))();
+  const choices = [];
+  for (const { type: tool } of clients) {
+    if (staleAccounts?.[tool]) {
+      const id = config.getAccount(staleAccounts[tool]).id;
+      choices.push({ name: `重新应用 / Reapply ${tool} · ${staleAccounts[tool]}`,
+        value: () => useAccount(String(id), { type: tool }) });
+    } else if (activeAccounts[tool]) {
+      choices.push({ name: `启动 ${toolName(tool)} · ${activeAccounts[tool]}`,
+        value: () => launch(tool, []) });
+    }
   }
+  if (Object.keys(config.getAllAccounts()).length) {
+    choices.push({ name: '切换项目账号 / Switch account', value: () => useAccount() });
+  }
+  choices.push(
+    { name: '添加账号 / Add account', value: () => addAccount() },
+    { name: '网页管理 / Web UI', value: () => startUI() },
+    { name: '已支持的 Agent / Agents', value: () => listAgents() },
+    { name: '检查配置 / Diagnostics', value: () => doctor() },
+    { name: '查看全部命令 / Help', value: () => program.outputHelp() },
+    { name: '退出 / Exit', value: () => {} }
+  );
+  const { action } = await require('inquirer').prompt([{
+    type: 'list', name: 'action', message: '选择操作 / Action', choices, pageSize: Math.min(choices.length, 12)
+  }]);
+  return action();
+}
 
+async function main() {
+  const [, , command, ...args] = process.argv;
+  // Forward native flags (including --help), stdin and stdout without
+  // Commander consuming options or a migration prompt interrupting a pipe.
+  if (['codex', 'cc', 'claude'].includes(command) || agentCommand(command)) return launch(command, args);
+  const interactive = process.stdin.isTTY && process.stdout.isTTY;
+  if (interactive && (!command || ['add', 'use'].includes(command)) && !args.some(arg => ['-h', '--help'].includes(arg))) {
+    try {
+      await require('./migration').maybeRunMigration();
+    } catch (error) {
+      console.error(chalk.yellow(`Migration check skipped: ${error.message}`));
+    }
+  }
+  if (!command) return interactive ? menu() : program.outputHelp();
   await program.parseAsync(process.argv);
+}
 
-  // Show help if no arguments provided
-  if (!process.argv.slice(2).length) {
-    program.outputHelp();
-  }
-})();
+main().catch(error => {
+  console.error(chalk.red(`✗ ${error.message}`));
+  process.exitCode = 1;
+});

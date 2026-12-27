@@ -4,7 +4,7 @@
 
 ## 项目概述
 
-AI Account Switch (ais) 是一个跨平台的命令行工具，用于在项目级别管理和切换不同的 AI 服务账号（Claude、Codex、CCR、Droids）。它会自动为各种 AI 工具生成配置文件，并提供 CLI 和 Web UI 两种界面。
+AI Account Switch (ais) 是一个跨平台的命令行工具，用于在项目级别管理和切换不同的 AI 服务账号。同一项目可分别绑定 Codex CLI、Claude Code、Gemini、Qwen、OpenCode 等工具。CCR 与 Other 共用 Claude Code 的绑定。CLI 和 Web UI 使用同一套切换逻辑。
 
 ## 开发命令
 
@@ -12,6 +12,9 @@ AI Account Switch (ais) 是一个跨平台的命令行工具，用于在项目�
 ```bash
 # 运行单元测试 (node --test, Node >= 18)
 npm test
+
+# 可选集成测试。需已安装 codex 和 claude，额外检测 gemini、qwen、opencode、kilo，使用临时目录和本地模拟接口
+npm run test:native
 
 # 运行单个测试文件
 node tests/presets.test.js
@@ -29,6 +32,23 @@ npm install
 npm link
 ```
 
+### 常用操作
+
+在项目目录中运行 `ais` 可打开菜单。日常流程如下。
+
+```bash
+ais add work-codex -t codex --use
+ais add work-cc -t cc --use
+ais use -t cc
+ais status --json
+ais current codex
+ais doctor
+ais codex
+ais cc
+```
+
+`ais ui --no-open` 在 `127.0.0.1` 启动管理界面。`ais add` 支持 `--base-url`、`--model`、`--auth-mode`（仅 CC）和 `--advanced`。脚本用 `--key-stdin` 从管道读取单行密钥，必须指定名称和类型，已有账号不会被覆盖。
+
 ## 架构设计
 
 ### 核心组件
@@ -38,23 +58,22 @@ npm link
 - 处理全局配置 (`~/.ai-account-switch/config.json`) 和项目配置 (`.ais-project-config`)
 - 实现智能目录检测（类似 git 向上搜索）
 - 管理账号 ID、MCP 服务器和模型组
-- 关键方法：
-  - `findProjectRoot()` - 向上搜索项目配置
-  - `readGlobalConfig()` / `saveGlobalConfig()` - 全局账号存储
-  - `readProjectConfig()` / `saveProjectConfig()` - 项目特定设置
-  - `generateClaudeConfig()` - 创建 `.claude/settings.local.json`
-  - `generateCodexProfile()` - 创建 Codex TOML profiles
-  - `generateCCRConfig()` - 更新 CCR router 配置
-  - `generateDroidsConfig()` - 创建 Droids JSON 配置
+- `projectRoot()` 定位配置目标，`findProjectRoot()` 仅返回已经初始化的目录
+- `getProjectStatus()` 返回 `projectRoot`、各工具的 `activeAccounts` 和最近的 `activeAccount`。`src/config/binding.js` 统一核对状态和启动条件，仅在配置不一致时返回 `staleAccounts`
+- `getProjectAccount(tool)` 按工具读取绑定，省略参数时查询最近选择的账号
+- `setProjectAccount(name)` 通过 `src/config/switch-transaction.js` 保护本次修改，生成成功后保存项目绑定、`accountIds` 和 Claude 自定义变量摘要 `managedEnv`
+- `src/config/storage.js` 提供严格的 JSON 读取和原子写入。读取失败时不可将损坏配置视为空文件
 
 **命令模块 (`src/commands/`)**
 - 模块化命令结构，单一职责
-- `account.js` - 账号 CRUD 操作（添加、列表、使用、删除、导出）
+- `add.js` - 账号新建、预设、交互式输入与管道输入
+- `account.js` - 账号列表、切换、状态、详情、删除和导出
+- `launch.js` - 校验绑定并启动 `ais codex` 和 `ais cc`（别名 `ais claude`），保留原生参数和退出码
 - `model.js` - Claude 账号的模型组管理（含 `ais model refresh`：实时解析最新模型并 diff 确认后应用）
 - `mcp.js` - MCP (Model Context Protocol) 服务器管理
 - `env.js` - 环境变量管理（列表、添加、设置、删除、显示、清空、编辑）
 - `utility.js` - 诊断和辅助命令（doctor、paths）
-- `helpers.js` - 共享工具函数（maskApiKey、验证）
+- `helpers.js` - 密钥和敏感环境变量的显示遮罩，账号校验在 `src/config/validate.js`
 - `index.js` - 统一导出接口
 
 **Provider 预设与模型自动更新（`src/presets.js` / `src/registry.js` / `src/model-discovery.js`）**
@@ -64,7 +83,7 @@ npm link
 - 新模型发布（如 GLM-5.3）的维护方式：有 discovery 的提供商通常**零改动**（客户端实时解析）；仅需同步更新 `presets.registry.json` 的 fallback 值并提交到 main，用户 24h 内自动生效，无需发 npm 包
 
 **Web UI 服务器 (`src/ui-server.js`)**
-- 内嵌 HTML/CSS/JS 的 HTTP 服务器
+- 仅监听 `127.0.0.1`，账号页的 CSS 和 JS 存放在 `src/ui/`
 - 提供账号管理的单页应用
 - 账号、MCP 和环境变量操作的 REST API 端点
 - 使用随机高位端口（49152-65535）避免冲突
@@ -77,18 +96,25 @@ npm link
 
 ### 生成的配置文件
 
+**扩展 Agent (`src/agents/`)**
+- `ais agents [--installed] [--json]` 从 `src/config/tools.js` 的工具表和 PATH 获取结果。
+- 新工具在 `src/agents/index.js` 注册，`publicAgents()` 为 Web 提供元数据。`accountTool()` 必须返回独立绑定，只有 CCR、Other 与 Claude 共用。
+- 由 `prepareLaunch` 按工具构建子进程环境，凭据不进入命令行参数或项目文件。只使用内置命令与变量，禁止将导入账号中的命令或环境直接传给子进程。
+- 测试见 `tests/agents.test.js` 与可选的 `tests/native-agents.js`。
+
 **Claude Code 集成**
 - `.claude/settings.local.json` - 项目级 Claude 配置
-- 包含 `env.ANTHROPIC_AUTH_TOKEN` 和 `env.ANTHROPIC_BASE_URL`
+- `authMode: "apiKey"` 写入 `ANTHROPIC_API_KEY`，`token` 写入 `ANTHROPIC_AUTH_TOKEN`，未选中的变量显式置空，避免继承用户级旧凭据。`ais cc` 独占 `--settings` 传入私有临时配置文件，退出时清理
+- CLI 新建时无自定义地址默认 `apiKey`，有地址默认 `token`。旧账号无 `authMode` 时沿用 `token`
+- 切换时清理旧地址、旧模型和上个账号未被手动改动的自定义变量，保留权限和 MCP 设置
 - 包含账号配置中的自定义环境变量
 - 自动添加到 `.gitignore`
 
 **Codex 集成**
-- `~/.codex/config.toml` - 全局 Codex profiles
-- `.codex-profile` - 项目级 profile 引用
-- 使用 OpenAI 兼容的 `wire_api = "chat"` 格式
-- 支持三种 wire API 模式：chat、responses、env
-- 自动为仅域名的 URL 添加 `/v1`
+- Codex CLI 0.134.0 起使用 `$CODEX_HOME/<name>.config.toml`，默认目录 `~/.codex`
+- `.codex-profile` 记录由项目路径派生的 profile 名称
+- `wire_api = "responses"`，`env_key` 指向运行时注入密钥的变量，默认 `AIS_USER_API_KEY`
+- 普通切换和启动不改全局 `config.toml` 与 `auth.json`，不在 profile 内保存密钥
 
 **CCR (Claude Code Router) 集成**
 - `~/.claude-code-router/config.json` - CCR 配置
@@ -103,7 +129,7 @@ npm link
 **MCP 集成**
 - 在 `~/.ai-account-switch/config.json` 中全局管理
 - 项目级启用状态在项目配置中跟踪
-- 同步到 `.claude/settings.local.json` 的 `mcpServers` 键下
+- 用 `ais mcp sync` 同步 `.mcp.json`，账号切换保留现有配置
 - 支持 stdio、sse 和 http 服务器类型
 - 支持三种作用范围（scope）：
   - `local`（默认）：仅当前项目可用，配置存储在全局，启用状态在项目配置中
@@ -133,11 +159,9 @@ npm link
 - 环境变量传递给 Claude Code
 
 **Codex**
-- 在 `~/.codex/config.toml` 中生成 TOML profiles
-- 创建项目级 `.codex-profile` 文件
-- 处理重复 profile 清理
-- 智能 URL 处理（需要时自动添加 `/v1`）
-- 支持 wire_api 模式选择（chat/responses/env）
+- `CodexGenerator.describe(account)` 计算预期的 profile 名、路径、环境变量名和 TOML 内容
+- `generate(account)` 仅替换 AIS 管理的文件。启动前检查路径、引用和内容与当前账号一致
+- `ais codex` 自动设置 `--profile`，不可重复指定 `-p` 或 `--profile`
 
 **CCR (Claude Code Router)**
 - 同时更新 Provider 和 Router 配置
@@ -153,10 +177,9 @@ npm link
 ### 关键设计模式
 
 **智能目录检测**
-- 类似 git 的 `.git` 目录搜索
-- `findProjectRoot()` 向上遍历目录树
-- 允许命令在任何子目录中工作
-- 如果未找到项目配置则回退到当前目录
+- 从当前目录向上查找最近的 `.ais-project-config`，不跨越最近的 Git 根目录
+- Git 仓库首次使用时落在仓库根目录。没有项目配置也没有 Git 根目录时，回退到当前目录
+- 旧文件里只有 `activeAccount` 时按账号类型推断所属工具，下次成功切换时写入 `activeAccounts`
 
 **账号 ID 系统**
 - 自动递增的数字 ID（从 1 开始）
@@ -165,6 +188,7 @@ npm link
 - 首次运行时在迁移期间分配 ID
 
 **模型组**
+- `ais model` 默认使用 `getProjectAccount('Claude')`，即使最近切换的是 Codex
 - 每个 Claude 账号可以有多个模型组
 - 活动模型组决定使用哪些模型
 - 切换模型组会自动更新 Claude 配置
@@ -182,25 +206,22 @@ npm link
 
 **配置隔离**
 - 全局账号存储在用户主目录
-- 项目配置从不包含敏感数据（仅账号引用）
+- `.ais-project-config` 中的账号绑定仅保存名称，项目级 MCP 设置仍可能包含敏感值
+- Claude Code 和 Droids 的本地配置、全局账号文件以及导出 JSON 可能包含明文密钥
 - 自动更新 `.gitignore` 以保护敏感文件
 - 通过 `os.homedir()` 和 `path.join()` 处理跨平台路径
 
 ## 重要实现细节
 
-### Wire API 模式处理（Codex）
-添加 Codex 账号时，工具支持三种 wire API 模式：
-- `chat`（默认）- OpenAI 兼容的聊天格式
-- `responses` - Anthropic responses 格式
-- `env` - 使用环境变量进行身份验证
+### Codex 协议与认证
 
-模式存储在账号配置中，并在生成 Codex profiles 时应用。
+新旧账号统一使用 Responses API。旧 `chat` 和 `env` 字段只用于兼容历史账号。`ais codex` 向子进程提供密钥。配置生成、状态和诊断输出均不得包含密钥原文。只支持 Chat Completions 的服务不能直接接入。
 
 ### URL 规范化（Codex）
 工具智能处理 API URL：
 - 仅域名的 URL（如 `https://api.example.com`）→ 自动添加 `/v1`
 - 带路径的 URL（如 `https://api.example.com/v2`）→ 保持原样
-- 这可以防止常见的 Cloudflare 400 错误
+- 官方 API 未填地址时使用 `https://api.openai.com/v1`
 
 ### CCR Router 集成
 使用 CCR 账号时：
@@ -211,21 +232,12 @@ npm link
 5. 如果未找到 CCR CLI，提供清晰的后续步骤
 
 ### Doctor 命令
-`ais doctor` 命令通过检查以下内容诊断配置问题：
-- 当前目录和项目根目录
-- AIS 项目配置是否存在
-- Claude Code 配置（`.claude/settings.local.json`）
-- 全局 Claude 配置（`~/.claude/settings.json`）
-- 账号类型特定的配置（Codex TOML、CCR JSON、Droids JSON）
-- 提供可操作的修复建议
+
+`ais doctor` 默认只检查本地的项目绑定、生成文件、CLI 版本以及旧版 Codex 配置，不发送模型请求。`ais doctor --fix` 先备份全局 `config.toml`，再将可识别的旧版 AIS provider 的 `wire_api = "chat"` 改为 `"responses"`。不得改动手写 provider、登录和其他配置。原文件和备份都可能含明文凭据，需提示用户审查清理。
 
 ### Web UI 架构
-UI 服务器将所有 HTML/CSS/JS 嵌入单个文件：
-- 无外部依赖或构建步骤
-- 为根路径提供静态 HTML
-- 数据操作的 REST API 端点
-- 自动端口冲突解决
-- 启动时自动打开浏览器
+
+`src/ui-server.js` 提供页面和同源 API。`GET /api/project` 读取当前目录的绑定，`POST /api/accounts/<name>/use` 使用同一配置管理器切换。账号页支持重新应用。默认自动打开浏览器，`--no-open` 可关闭该行为。
 
 ### 环境变量管理实现细节
 **跨平台路径处理**
@@ -264,10 +276,10 @@ UI 服务器将所有 HTML/CSS/JS 嵌入单个文件：
 
 ## 常见陷阱
 
-**Codex Profile 重复**
-- 写入新 profile 之前必须清理旧 profile
-- 使用正则表达式匹配包括嵌套内容的整个 profile 部分
-- 使用各种 TOML 结构进行测试
+**Codex Profile 兼容**
+- 禁止在普通切换时编辑全局 `config.toml` 或写入 `auth.json`
+- 测试使用临时 `HOME`、`USERPROFILE` 和 `CODEX_HOME`，包含同名目录、空格及非 ASCII 路径
+- 校验未显式指定 `--fix` 时不改旧配置。修复前应生成原文备份，手写 provider 保持原样
 
 **CCR Router 重启**
 - CCR CLI 必须已安装并在 PATH 中
@@ -342,6 +354,6 @@ console.log(`  ${chalk.gray('•')} ${chalk.cyan(key)} = ${chalk.yellow(value)}`
 - Claude 配置：`.claude/settings.local.json`
 - Claude 用户配置：`~/.claude/settings.json`（跨平台：Windows `%APPDATA%\claude\settings.json`，macOS/Linux `~/.config/claude/settings.json`）
 - Codex profile：`.codex-profile`
-- Codex 全局：`~/.codex/config.toml`
+- Codex 独立配置：`$CODEX_HOME/<name>.config.toml`，`CODEX_HOME` 默认为 `~/.codex`
 - CCR 配置：`~/.claude-code-router/config.json`
 - Droids 配置：`.droids/config.json`

@@ -4,6 +4,9 @@
  */
 const fs = require('fs');
 const path = require('path');
+const { accountTool, toolTypes } = require('./tools');
+const { managedEnv } = require('./managed-env');
+const { readConfig, saveConfig } = require('./storage');
 
 class ProjectConfigManager {
   constructor(globalConfig) {
@@ -14,87 +17,100 @@ class ProjectConfigManager {
   /**
    * Get project configuration file path
    */
-  getProjectConfigPath(projectRoot = process.cwd()) {
+  getProjectConfigPath(projectRoot = this.globalConfig.projectRoot()) {
     return path.join(projectRoot, this.projectConfigFilename);
   }
 
   /**
    * Read project configuration
    */
-  read(projectRoot = process.cwd()) {
+  read(projectRoot = this.globalConfig.projectRoot()) {
     const projectConfigFile = this.getProjectConfigPath(projectRoot);
     if (!fs.existsSync(projectConfigFile)) {
       return null;
     }
 
-    try {
-      const data = fs.readFileSync(projectConfigFile, 'utf8');
-      return JSON.parse(data);
-    } catch (error) {
-      return null;
-    }
+    return readConfig(projectConfigFile);
   }
 
-  /**
-   * Save project configuration
-   */
-  save(projectConfig, projectRoot = process.cwd()) {
-    const projectConfigFile = this.getProjectConfigPath(projectRoot);
-    fs.writeFileSync(projectConfigFile, JSON.stringify(projectConfig, null, 2), 'utf8');
+  save(projectConfig, projectRoot = this.globalConfig.projectRoot()) {
+    saveConfig(this.getProjectConfigPath(projectRoot), projectConfig);
   }
 
-  /**
-   * Set current project's active account
-   */
-  setAccount(accountName, projectRoot = process.cwd()) {
-    const projectConfigFile = this.getProjectConfigPath(projectRoot);
-
-    // Read existing project config to preserve enabledMcpServers
-    let existingConfig = {};
-    if (fs.existsSync(projectConfigFile)) {
-      try {
-        const data = fs.readFileSync(projectConfigFile, 'utf8');
-        existingConfig = JSON.parse(data);
-      } catch (error) {
-        // If parsing fails, start fresh
+  // Old files only have activeAccount. Derive its tool on read, and only
+  // persist the new map on the next successful switch.
+  getActiveAccounts(projectConfig = this.read(), accounts = this.globalConfig.getAllAccounts()) {
+    const result = {};
+    if (!projectConfig) return result;
+    const bindings = projectConfig.activeAccounts;
+    if (bindings) {
+      for (const tool of toolTypes) {
+        const name = bindings[tool];
+        if (typeof name === 'string' && Object.hasOwn(accounts, name) &&
+            accountTool(accounts[name].type) === tool &&
+            (projectConfig.accountIds?.[tool] == null || projectConfig.accountIds[tool] === accounts[name].id)) {
+          result[tool] = name;
+        }
+      }
+    } else {
+      const name = projectConfig.activeAccount;
+      if (typeof name === 'string' && Object.hasOwn(accounts, name)) {
+        result[accountTool(accounts[name].type)] = name;
       }
     }
+    return result;
+  }
 
-    const projectConfig = {
+  setAccount(accountName, projectRoot = this.globalConfig.projectRoot()) {
+    const accounts = this.globalConfig.getAllAccounts();
+    if (!Object.hasOwn(accounts, accountName)) return false;
+    const account = accounts[accountName];
+    const existing = this.read(projectRoot) || {};
+    const activeAccounts = this.getActiveAccounts(existing, accounts);
+    const accountIds = {};
+    const setAtByTool = {};
+    for (const tool of Object.keys(activeAccounts)) {
+      accountIds[tool] = accounts[activeAccounts[tool]].id;
+      setAtByTool[tool] = existing.setAtByTool?.[tool] ?? existing.setAt;
+    }
+    const tool = accountTool(account.type);
+    const setAt = new Date().toISOString();
+    this.save({
+      enabledMcpServers: [],
+      ...existing,
       activeAccount: accountName,
+      activeAccounts: { ...activeAccounts, [tool]: accountName },
+      accountIds: { ...accountIds, [tool]: account.id },
+      ...(tool === 'Claude' ? { managedEnv: managedEnv(account.customEnv) } : {}),
       projectPath: projectRoot,
-      setAt: new Date().toISOString(),
-      enabledMcpServers: existingConfig.enabledMcpServers || []
-    };
-
-    this.save(projectConfig, projectRoot);
+      setAt,
+      setAtByTool: { ...setAtByTool, [tool]: setAt }
+    }, projectRoot);
     return true;
   }
 
-  /**
-   * Get current project's active account with full details
-   */
-  getAccount(projectRoot = process.cwd()) {
-    try {
-      const projectConfig = this.read(projectRoot);
-      if (!projectConfig) {
-        return null;
-      }
-
-      // Get the full account details from global config
-      const account = this.globalConfig.getAccount(projectConfig.activeAccount);
-      if (account) {
-        return {
-          name: projectConfig.activeAccount,
-          ...account,
-          setAt: projectConfig.setAt,
-          projectRoot: projectRoot
-        };
-      }
-      return null;
-    } catch (error) {
-      return null;
+  // Read one consistent pair of project and global files, even when the
+  // project has several tools. Never expose account data in status JSON.
+  getSelection(projectRoot = this.globalConfig.projectRoot()) {
+    const project = this.read(projectRoot);
+    const accounts = this.globalConfig.getAllAccounts();
+    const activeAccounts = this.getActiveAccounts(project, accounts);
+    const byTool = {};
+    let recent = null;
+    for (const [tool, name] of Object.entries(activeAccounts)) {
+      byTool[tool] = {
+        ...accounts[name], name, projectRoot,
+        ...(tool === 'Claude' ? { managedEnv: project.managedEnv } : {}),
+        setAt: project.setAtByTool?.[tool] || project.setAt
+      };
+      if (name === project.activeAccount) recent = byTool[tool];
     }
+    return { byTool, activeAccounts, recent, managedEnv: project?.managedEnv };
+  }
+
+  getAccount(projectRoot = this.globalConfig.projectRoot(), tool) {
+    const { byTool, recent } = this.getSelection(projectRoot);
+    return tool ? byTool[tool] || null : recent;
   }
 
   // MCP Server methods for project
@@ -102,7 +118,7 @@ class ProjectConfigManager {
   /**
    * Get project's enabled MCP servers
    */
-  getMcpServers(projectRoot = process.cwd()) {
+  getMcpServers(projectRoot = this.globalConfig.projectRoot()) {
     try {
       const projectConfig = this.read(projectRoot);
       if (!projectConfig) {
@@ -117,7 +133,7 @@ class ProjectConfigManager {
   /**
    * Check if MCP server is enabled in current project
    */
-  isMcpServerEnabled(serverName, projectRoot = process.cwd()) {
+  isMcpServerEnabled(serverName, projectRoot = this.globalConfig.projectRoot()) {
     try {
       const projectConfig = this.read(projectRoot);
       if (!projectConfig) {
@@ -134,7 +150,7 @@ class ProjectConfigManager {
   /**
    * Enable MCP server for current project with scope
    */
-  enableMcpServer(serverName, scope, projectRoot = process.cwd()) {
+  enableMcpServer(serverName, scope, projectRoot = this.globalConfig.projectRoot()) {
     const projectConfigFile = this.getProjectConfigPath(projectRoot);
     if (!fs.existsSync(projectConfigFile)) {
       throw new Error('Project not configured. Run "ais use" first.');
@@ -183,7 +199,7 @@ class ProjectConfigManager {
   /**
    * Disable MCP server for current project
    */
-  disableMcpServer(serverName, projectRoot = process.cwd()) {
+  disableMcpServer(serverName, projectRoot = this.globalConfig.projectRoot()) {
     const projectConfig = this.read(projectRoot);
     if (!projectConfig) {
       throw new Error('Project not configured. Run "ais use" first.');
@@ -203,7 +219,7 @@ class ProjectConfigManager {
   /**
    * Remove MCP server from current project's enabled list
    */
-  removeMcpServer(serverName, projectRoot = process.cwd()) {
+  removeMcpServer(serverName, projectRoot = this.globalConfig.projectRoot()) {
     try {
       const projectConfig = this.read(projectRoot);
       if (!projectConfig) {
@@ -227,7 +243,7 @@ class ProjectConfigManager {
   /**
    * Get all available MCP servers including project-scoped ones
    */
-  getAllMcpServers(projectRoot = process.cwd()) {
+  getAllMcpServers(projectRoot = this.globalConfig.projectRoot()) {
     const globalServers = this.globalConfig.getAllMcpServers();
 
     try {

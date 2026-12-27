@@ -6,6 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const { CONFIG_FILES } = require('../constants');
+const { readConfig, saveConfig } = require('./storage');
 
 class GlobalConfigManager {
   constructor() {
@@ -20,7 +21,7 @@ class GlobalConfigManager {
    */
   ensureConfigExists() {
     if (!fs.existsSync(this.globalConfigDir)) {
-      fs.mkdirSync(this.globalConfigDir, { recursive: true });
+      fs.mkdirSync(this.globalConfigDir, { recursive: true, mode: 0o700 });
     }
 
     if (!fs.existsSync(this.globalConfigFile)) {
@@ -34,46 +35,38 @@ class GlobalConfigManager {
    * Find project root by searching upwards for .ais-project-config file
    */
   findProjectRoot(startDir = process.cwd()) {
-    let currentDir = path.resolve(startDir);
-    const rootDir = path.parse(currentDir).root;
-
-    while (currentDir !== rootDir) {
-      const configPath = path.join(currentDir, this.projectConfigFilename);
-      if (fs.existsSync(configPath)) {
-        return currentDir;
-      }
-      currentDir = path.dirname(currentDir);
-    }
-
-    const configPath = path.join(rootDir, this.projectConfigFilename);
-    if (fs.existsSync(configPath)) {
-      return rootDir;
-    }
-
-    return null;
+    const dir = this.projectRoot(startDir);
+    return fs.existsSync(path.join(dir, this.projectConfigFilename)) ? dir : null;
   }
 
-  /**
-   * Read global configuration
-   */
-  read() {
-    try {
-      const data = fs.readFileSync(this.globalConfigFile, 'utf8');
-      const config = JSON.parse(data);
-      if (!config.nextAccountId) {
-        config.nextAccountId = 1;
-      }
-      return config;
-    } catch (error) {
-      return { accounts: {}, mcpServers: {}, nextAccountId: 1 };
+  // On first use from a subdirectory, initialize at the nearest Git root.
+  projectRoot(startDir = process.cwd()) {
+    let dir = path.resolve(startDir);
+    while (true) {
+      if (fs.existsSync(path.join(dir, this.projectConfigFilename)) ||
+          fs.existsSync(path.join(dir, '.git'))) return dir;
+      const parent = path.dirname(dir);
+      if (parent === dir) return path.resolve(startDir);
+      dir = parent;
     }
+  }
+
+  read() {
+    const config = readConfig(this.globalConfigFile);
+    config.accounts ??= {};
+    if (typeof config.accounts !== 'object' || Array.isArray(config.accounts) ||
+        Object.values(config.accounts).some(a => !a || typeof a !== 'object' || Array.isArray(a))) {
+      throw new Error(`Invalid accounts / 账号列表损坏，未覆盖 ${this.globalConfigFile}`);
+    }
+    if (!config.nextAccountId) config.nextAccountId = 1;
+    return config;
   }
 
   /**
    * Save global configuration
    */
   save(config) {
-    fs.writeFileSync(this.globalConfigFile, JSON.stringify(config, null, 2), 'utf8');
+    saveConfig(this.globalConfigFile, config);
   }
 
   /**
@@ -83,18 +76,38 @@ class GlobalConfigManager {
     const config = this.read();
     let needsSave = false;
 
-    if (!config.nextAccountId) {
-      config.nextAccountId = 1;
-      needsSave = true;
-    }
-
-    Object.keys(config.accounts || {}).forEach(name => {
-      if (!config.accounts[name].id) {
-        config.accounts[name].id = config.nextAccountId;
-        config.nextAccountId++;
+    const accounts = Object.values(config.accounts);
+    const seen = new Set();
+    const pending = [];
+    let maxId = 0;
+    for (const account of accounts) {
+      const id = typeof account.id === 'string' && /^\d+$/.test(account.id) ? Number(account.id) : account.id;
+      if (!Number.isSafeInteger(id) || id < 1 || seen.has(id)) {
+        pending.push(account);
+        continue;
+      }
+      seen.add(id);
+      maxId = Math.max(id, maxId);
+      if (id !== account.id) {
+        account.id = id;
         needsSave = true;
       }
-    });
+    }
+    if (typeof config.nextAccountId === 'string' && /^\d+$/.test(config.nextAccountId)) {
+      config.nextAccountId = Number(config.nextAccountId);
+      needsSave = true;
+    }
+    if (!Number.isSafeInteger(config.nextAccountId) || config.nextAccountId <= maxId) {
+      config.nextAccountId = maxId + 1;
+      needsSave = true;
+    }
+    if (!Number.isSafeInteger(config.nextAccountId + pending.length)) {
+      throw new Error(`Invalid account ID range / 账号 ID 超出范围，请检查 ${this.globalConfigFile}`);
+    }
+    for (const account of pending) {
+      account.id = config.nextAccountId++;
+      needsSave = true;
+    }
 
     if (needsSave) {
       this.save(config);
@@ -107,20 +120,14 @@ class GlobalConfigManager {
   getAccountByIdOrName(idOrName) {
     const accounts = this.getAllAccounts();
 
-    const id = parseInt(idOrName, 10);
-    if (!isNaN(id)) {
+    if (/^[0-9]+$/.test(idOrName)) {
       for (const [name, account] of Object.entries(accounts)) {
-        if (account.id === id) {
-          return { name, ...account };
-        }
+        if (account.id === Number(idOrName)) return { ...account, name };
       }
     }
-
-    const account = accounts[idOrName];
-    if (account) {
-      return { name: idOrName, ...account };
+    if (Object.hasOwn(accounts, idOrName)) {
+      return { ...accounts[idOrName], name: String(idOrName) };
     }
-
     return null;
   }
 
@@ -130,7 +137,40 @@ class GlobalConfigManager {
   addAccount(name, accountData) {
     const config = this.read();
 
-    const isNewAccount = !config.accounts[name];
+    this.putAccount(config, name, accountData);
+    this.save(config);
+    return true;
+  }
+
+  importAccounts(accounts, overwrite = false) {
+    const config = this.read();
+    const { validateAccount } = require('./validate');
+    const root = this.projectRoot();
+    let imported = 0;
+    let skipped = 0;
+    if (!accounts || typeof accounts !== 'object' || Array.isArray(accounts)) {
+      throw new Error('Invalid export / 请选择 AIS 导出的账号 JSON');
+    }
+    for (const [name, data] of Object.entries(accounts)) {
+      if (Object.hasOwn(config.accounts, name) && !overwrite) {
+        skipped++;
+        continue;
+      }
+      validateAccount({ ...data, name }, root);
+      this.putAccount(config, name, data);
+      imported++;
+    }
+    // Validate the whole batch before replacing the file, preserving local IDs.
+    if (imported) this.save(config);
+    return { imported, skipped };
+  }
+
+  putAccount(config, name, accountData) {
+    if (typeof name !== 'string' || !name.trim() || /[\x00-\x1f\x7f]/.test(name) ||
+        ['__proto__', 'constructor', 'prototype', '.', '..'].includes(name)) {
+      throw new Error('Invalid account name / 账号名无效');
+    }
+    const isNewAccount = !Object.hasOwn(config.accounts, name);
     const accountId = isNewAccount ? config.nextAccountId : config.accounts[name].id;
 
     config.accounts[name] = {
@@ -140,12 +180,9 @@ class GlobalConfigManager {
       updatedAt: new Date().toISOString()
     };
 
-    if (isNewAccount) {
-      config.nextAccountId++;
-    }
+    delete config.accounts[name].name;
 
-    this.save(config);
-    return true;
+    if (isNewAccount) config.nextAccountId++;
   }
 
   /**
@@ -161,7 +198,7 @@ class GlobalConfigManager {
    */
   getAccount(name) {
     const accounts = this.getAllAccounts();
-    return accounts[name] || null;
+    return Object.hasOwn(accounts, name) ? accounts[name] : null;
   }
 
   /**
@@ -169,7 +206,7 @@ class GlobalConfigManager {
    */
   removeAccount(name) {
     const config = this.read();
-    if (config.accounts[name]) {
+    if (Object.hasOwn(config.accounts, name)) {
       delete config.accounts[name];
       this.save(config);
       return true;
@@ -182,7 +219,7 @@ class GlobalConfigManager {
    */
   accountExists(name) {
     const accounts = this.getAllAccounts();
-    return !!accounts[name];
+    return Object.hasOwn(accounts, name);
   }
 
   // MCP Server methods

@@ -10,7 +10,7 @@ const WIRE_API_MODES = {
   ENV: 'env'
 };
 
-const DEFAULT_WIRE_API = WIRE_API_MODES.CHAT;
+const DEFAULT_WIRE_API = WIRE_API_MODES.RESPONSES;
 
 // Account types
 const ACCOUNT_TYPES = {
@@ -21,7 +21,8 @@ const ACCOUNT_TYPES = {
 };
 
 // Account type values as array (for iteration)
-const ACCOUNT_TYPE_VALUES = ['Claude', 'Codex', 'CCR', 'Droids', 'Other'];
+const ACCOUNT_TYPE_VALUES = ['Claude', 'Codex', 'CCR', 'Droids', 'Other',
+  ...require('./agents').agents.map(agent => agent.type)];
 
 // MCP server scopes
 const MCP_SCOPES = {

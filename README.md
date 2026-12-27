@@ -2,15 +2,16 @@
 
 简体中文 | [English](README_EN.md)
 
-一个跨平台的命令行工具，用于管理和切换不同项目的 Claude/Codex/Droids 账户配置。
+在同一个项目中为 **Codex、Claude Code、Gemini、Qwen、OpenCode 等工具**分别选择账号。运行 `ais agents --installed` 发现本机可用的工具，或用 `ais ui` 从网页管理。
 
 ## 特性
 
 - **跨平台支持**：在 macOS、Linux 和 Windows 上无缝运行
 - **多账户管理**：存储和管理多个 AI 服务账户
-- **项目级配置**：每个项目可以使用不同的账户
+- **项目级配置**：`ais status` 显示每个工具的账号和项目路径
 - **智能目录检测**：在项目的任何子目录中都能工作（类似 git）
-- **Claude Code 集成**：自动生成 `.claude/settings.local.json` 配置文件
+- **Claude Code 集成**：支持 API Key 和 Bearer Token，保留项目权限及其他设置
+- **Codex CLI 集成**：使用独立的 Responses 配置文件，保留全局登录状态
 - **Web UI 管理界面**：
   - 🎨 现代化单页面应用,支持深色/浅色主题
   - 🌍 中英文双语支持,一键切换
@@ -56,7 +57,7 @@ export PATH="$PATH:$(npm config get prefix)/bin"
 
 ```bash
 # 克隆仓库
-git clone https://github.com/yourusername/ai-agent-user-swith.git
+git clone https://github.com/DeanWanghewei/ai-agent-user-swith.git
 cd ai-agent-user-swith
 
 # 安装依赖
@@ -68,21 +69,134 @@ npm link
 
 ## 使用方法
 
+### 快速开始
+
+先安装要用的 CLI，确认 `codex --version` 或 `claude --version` 可用。Codex 要求 0.134.0 或更高版本。AIS 管理 API 密钥和服务地址，已有的 ChatGPT 或 Claude 订阅登录仍由原生工具管理。
+
+在项目目录运行 `ais` 打开菜单，或直接运行 `ais codex`、`ais cc`。交互终端首次启动时会引导你选择或添加对应账号。
+
+#### 选择工具
+
+先用 `ais agents` 查看支持列表。`ais agents --installed` 只查找 PATH 中的程序，不运行外部命令。下面的工具名同时用于 `ais add -t`、`ais use -t`、`ais current` 和 `ais <工具名>`。
+
+```bash
+ais agents --installed
+ais add research -t gemini --use
+ais gemini -p "概括项目结构"
+ais add review -t opencode --model my-model --base-url https://gateway.example.com/v1 --use
+ais opencode run "检查最近的修改"
+```
+
+| Agent 与原生文档 | 工具名 | 账号配置 |
+|---|---|---|
+| [Codex CLI](https://developers.openai.com/codex/config-advanced/#profiles) | `codex` | Responses API，需 Codex CLI ≥ 0.134.0 |
+| [Claude Code](https://code.claude.com/docs/en/authentication) | `cc` | Anthropic API Key 或 Bearer Token |
+| [Gemini CLI](https://geminicli.com/docs/reference/configuration/) | `gemini` | Gemini API Key，支持自定义地址与模型 |
+| [Qwen Code](https://qwenlm.github.io/qwen-code-docs/en/users/configuration/auth/) | `qwen` | 默认国内百炼，可改用兼容网关 |
+| [OpenCode](https://opencode.ai/docs/providers/) | `opencode` | Chat Completions，必填模型 ID |
+| [Kilo CLI](https://kilo.ai/docs/code-with-ai/platforms/cli) | `kilo` | Chat Completions，必填模型 ID |
+| [Kimi Code CLI](https://www.kimi.com/code/docs/en/kimi-code-cli/configuration/env-vars) | `kimi` | 支持 `KIMI_MODEL_*` 的版本，默认 `kimi-for-coding` |
+| [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/authenticate-copilot-cli) | `copilot` | 带 Copilot Requests 权限的 GitHub 细粒度令牌 |
+| [Cursor CLI](https://cursor.com/changelog/cli-jan-08-2026) | `cursor` | Cursor API Key，调用 `cursor-agent` |
+| [Amp CLI](https://ampcode.com/docs/cli) | `amp` | Amp 访问令牌 |
+| [Factory Droid](https://github.com/Factory-AI/droid-action) | `factory` | Factory API Key，调用 `droid` |
+| [Continue CLI](https://docs.continue.dev/cli/quickstart) | `cn` | Continue Hub 令牌，沿用原生模型配置 |
+| [Mistral Vibe](https://docs.mistral.ai/vibe/code/cli/api-keys-profiles) | `vibe` | Mistral API Key，可指定原生模型别名 |
+| [Aider](https://aider.chat/docs/llms/openai-compat.html) | `aider` | OpenAI 兼容接口，必填模型 ID |
+| [Goose](https://github.com/aaif-goose/goose/blob/main/documentation/docs/getting-started/providers.md) | `goose` | OpenAI 提供商，必填模型 ID |
+| [Qoder CLI](https://docs.qoder.com/cli/authentication) | `qoder` | Qoder 个人访问令牌 |
+| [CodeBuddy Code](https://www.codebuddy.cn/docs/cli/iam) | `codebuddy` | 中国版 API Key |
+
+**生效范围**　新增工具只在通过 `ais <工具名>` 启动时注入账号。`ais use` 记录项目选择，编辑后下次启动读取新值，无需改写各工具的全局登录或在项目保存新密钥。直接运行原程序仍按它自己的配置工作。AIS 账号库仍在用户目录明文保存密钥，导出文件也含密钥。旧版 `droids` 继续生成 `.droids/config.json`，Factory 官方密钥请用 `-t factory`。
+
+**复用已有网关**　Codex、Qwen、OpenCode、Kilo、Aider、Goose 之间可以用 `--from` 复制原地址和密钥，模型可另选。复制出的账号独立保存，后续修改互不影响。命令不会覆盖同名账号，也不能同时指定新地址。请确认网关支持目标工具的接口，Codex 使用 Responses，其余使用 Chat Completions。
+
+```bash
+ais add review-kilo -t kilo --from review --use
+ais add review-codex -t codex --from review --model my-responses-model
+```
+
+**兼容性说明**
+
+- Gemini CLI 0.73.0 支持本次启动指定 API Key 认证。较早版本或组织策略可能影响结果。Gemini 地址支持 HTTPS 或本机 HTTP。
+- Qwen Code 使用 `--bare` 防止同名模型覆盖密钥与地址，也会跳过已有偏好、扩展和 MCP 自动加载。默认模型为 `qwen3-coder-plus`。国际站需填写对应的服务地址。
+- OpenCode 1.19.6 和 Kilo CLI 7.11.3 已通过本地模拟服务测试。AIS 为会话指定提供商和模型。调试配置、连接远程服务器以及自行指定 `-m` 时请直接使用原生 CLI。
+- Copilot 的 BYOK 文件和 CodeBuddy 的 `apiKeyHelper` 或 `models.json` 可能影响实际路由。CLI 令牌切换不会切换 IDE 或浏览器登录。
+
+#### 第一次绑定
+
+按需添加一个或两个账号，按提示输入对应的 API Key。`--use` 会在添加后立即绑定到项目。
+
+```bash
+ais add work-codex -t codex --use
+ais add work-cc -t cc --use
+ais status
+```
+
+```bash
+ais codex              # 启动 Codex CLI
+ais cc                 # 启动 Claude Code
+```
+
+#### 切换已有账号
+
+```bash
+ais ls -t codex        # 只列出 Codex 账号
+ais use -t cc          # 从列表选择 Claude Code 账号
+ais use work-codex     # 也可以传 ais ls 中的数字 ID
+ais current cc         # 查看 Claude Code 绑定
+ais current codex      # 查看 Codex 绑定
+ais status --json      # 供脚本读取
+```
+
+`-t` 是 `--type` 的简写。再次运行 `ais use` 可以重新生成配置。切换后请新开会话，已运行的进程不会自动更新。`ais model` 默认管理项目绑定的 Claude Code 账号，不受最近一次 Codex 切换影响。
+
+**修改后如何确认已生效**　`ais status` 会核对项目文件。看到「待重新应用」时，执行该行的 `ais use <ID>`，或在网页点击「重新应用」。只改备注无需重新应用。Codex 密钥由启动器在每次启动时读取，单独更换密钥也无需重新生成 profile。
+
+脚本可读取 `ais status --json`。`activeAccounts` 表示已选账号，有差异时才会出现 `staleAccounts`，例如 `{"Claude":"team"}`。`ais current cc` 只输出已选名称。直接在终端运行 `ais cc` 或 `ais codex` 时，配置不匹配会先询问是否重新应用，默认取消。带参数或通过管道运行时会以非零状态退出，保留原文件。
+
+#### 自定义地址与脚本
+
+```bash
+# 替换为服务商给出的地址和模型名
+ais add relay -t cc --base-url https://gateway.example.com --auth-mode token --model my-model --use
+
+# Bash / zsh，密钥已由环境或密钥管理器提供
+printf '%s\n' "$OPENAI_API_KEY" | ais add ci-codex -t codex --key-stdin --use
+```
+
+`--key-stdin` 从管道读取一行密钥，须指定名称和类型，同名账号不会被覆盖。交互模式下用 `--advanced` 填写邮箱、描述、自定义环境变量和 Claude 模型组。用 `ais add --help` 查看全部参数。
+
+#### 用 Web UI 切换
+
+运行 `ais ui`，核对页面中的项目目录，再选择账号。点击卡片上的 `#ID` 可复制切换命令。编辑时可选择仅保存，或保存并应用到当前项目。导入 JSON 会先预览，默认跳过同名账号。删除账号后，已生成的项目文件仍可能含有旧密钥。
+
+「测连接」只向服务地址发送不带密钥的 `HEAD` 请求。服务返回 401 也代表地址可达，密钥和模型权限需通过实际会话确认。
+
+服务器仅监听 `127.0.0.1` 的随机端口。`ais ui --no-open` 只打印访问地址。关闭网页后服务仍在运行，回到终端按 `Ctrl+C` 停止。
+
 ### 命令概览
 
 | 命令 | 别名 | 描述 |
 |------|------|------|
-| `ais add [name]` | - | 添加新的账户配置 |
-| `ais list` | `ls` | 列出所有可用账户（含ID） |
-| `ais use [name-or-id]` | - | 通过名称或ID为当前项目设置账户 |
-| `ais info` | - | 显示当前项目的账户信息 |
-| `ais current` | - | 显示当前账户名称 |
+| `ais` | - | 在交互式终端打开菜单 |
+| `ais agents [--installed] [--json]` | `tools` | 列出内置工具和安装情况 |
+| `ais <工具名> [args...]` | - | 使用项目账号启动对应 CLI |
+| `ais add [name] [-t tool] [--use]` | - | 添加账号，`--use` 同时应用到当前项目 |
+| `ais list [-t tool]` | `ls` | 按工具筛选账号，查看 ID |
+| `ais use [name-or-id] [-t tool]` | - | 按名称或 ID 切换，也可从列表选择 |
+| `ais status [--json]` | - | 查看项目路径和各工具绑定，支持脚本读取 |
+| `ais info [tool]` | - | 查看指定工具或最近切换的账号详情 |
+| `ais current [tool]` | - | 只输出账号名，省略工具时返回最近切换的账号 |
+| `ais codex [args...]` | - | 使用项目账号启动 Codex CLI，转发原生参数 |
+| `ais cc [args...]` | `ais claude` | 使用项目账号启动 Claude Code，转发原生参数 |
 | `ais remove [name-or-id]` | `rm` | 通过名称或ID删除账户 |
-| `ais model list` | `ls` | 列出当前账户的所有模型组 |
+| `ais model list` | `ls` | 列出当前项目 Claude Code 账号的模型组 |
 | `ais model add [name]` | - | 添加新的模型组 |
 | `ais model use <name>` | - | 切换到不同的模型组 |
 | `ais model remove [name]` | `rm` | 删除模型组 |
 | `ais model show [name]` | - | 显示模型组配置 |
+| `ais model refresh [name]` | - | 刷新预设账号的模型组 |
 | `ais mcp add [name]` | - | 添加新的 MCP 服务器 |
 | `ais mcp list` | `ls` | 列出所有 MCP 服务器 |
 | `ais mcp show [name]` | - | 显示 MCP 服务器详情 |
@@ -92,151 +206,16 @@ npm link
 | `ais mcp disable [name]` | - | 为当前项目禁用 MCP 服务器 |
 | `ais mcp enabled` | - | 显示已启用的 MCP 服务器 |
 | `ais mcp sync` | - | 同步 MCP 配置到 Claude Code |
-| `ais ui` | - | 启动 Web UI 管理界面 |
+| `ais ui [--no-open]` | - | 在本机启动 Web UI，支持不自动打开浏览器 |
 | `ais paths` | - | 显示配置文件路径 |
-| `ais doctor` | - | 诊断 Claude Code 配置问题 |
+| `ais doctor [--fix]` | - | 默认只做本地检查，`--fix` 可修复旧版 AIS 的 Codex 协议设置 |
 | `ais export <name-or-id>` | - | 通过名称或ID导出账户为 JSON 格式 |
 | `ais help` | - | 显示帮助信息 |
 | `ais --version` | - | 显示版本号 |
 
-### 快速开始
-
-#### 1. 添加账户
-
-交互式添加第一个账户：
-
-```bash
-ais add
-```
-
-或直接指定名称：
-
-```bash
-ais add my-claude-account
-```
-
-系统将提示你输入：
-- 账户类型（Claude、Codex、CCR、Droids、其他）
-- API Key
-- API URL（可选）
-- Email（可选）
-- 描述（可选）
-- 自定义环境变量（可选）
-  - 使用 `KEY=VALUE` 格式输入（例如：`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`）
-  - 工具会在完成前显示所有已添加的变量
-  - 直接按回车（不输入）即可完成添加
-
-#### 2. 列出所有账户
-
-查看所有已配置的账户及其ID：
-
-```bash
-ais list
-# 或
-ais ls
-```
-
-输出示例：
-```
-📋 Available Accounts (可用账号):
-
-● [1] my-claude-account
-   Type: Claude
-   API Key: sk-a****xyz
-   ...
-
-  [2] work-codex
-   Type: Codex
-   API Key: sk-b****abc
-   ...
-```
-
-当前项目激活的账户将用绿色圆点标记。
-
-#### 3. 为当前项目切换账户
-
-设置当前项目使用的账户（可以使用账户名或ID）：
-
-```bash
-# 使用账户名
-ais use my-claude-account
-
-# 或使用ID（更快捷）
-ais use 1
-```
-
-或交互式选择：
-
-```bash
-ais use
-```
-
-**注意**：此命令会自动生成 `.claude/settings.local.json` 文件用于 Claude Code CLI 集成。
-如果检测到当前项目是 Git 仓库，还会自动将配置文件添加到 `.gitignore` 中，避免将敏感信息提交到版本控制。
-你可以在项目的任何子目录中运行此命令 - 它会自动找到项目根目录。
-
-#### 4. 查看当前项目信息
-
-查看当前项目激活的账户：
-
-```bash
-ais info
-```
-
-或仅显示账户名称：
-
-```bash
-ais current
-```
-
-**注意**：这些命令可以在项目的任何子目录中使用，类似 git 命令的工作方式。
-
-#### 5. 使用 Web UI 管理界面
-
-启动可视化管理界面:
-
-```bash
-ais ui
-```
-
-这将在浏览器中打开 Web UI,服务器会自动使用一个随机的高位端口(49152-65535)。如果端口被占用,会自动尝试其他端口,提供以下功能:
-
-**界面特性:**
-- **账号管理**: 可视化的卡片界面,显示所有账号信息
-- **添加/编辑账号**: 友好的表单界面,支持所有配置项
-- **删除账号**: 一键删除,带确认提示
-- **搜索过滤**: 实时搜索账号名称、邮箱或类型
-- **批量操作**:
-  - 导出所有账号为 JSON 文件
-  - 从 JSON 文件导入账号(支持覆盖选项)
-- **主题切换**:
-  - iOS 风格的 Switch 开关
-  - 支持浅色和深色主题
-  - 默认跟随系统主题设置
-- **多语言支持**:
-  - 中文/英文一键切换
-  - 界面默认使用中文
-  - 语言设置自动保存
-
-**UI 使用提示:**
-- 所有修改实时同步到本地配置
-- 关闭浏览器窗口不影响数据
-- 按 `Ctrl+C` 停止 Web 服务器
-- 支持在任何浏览器中使用
-
-#### 6. 删除账户
-
-删除不再需要的账户：
-
-```bash
-ais remove old-account
-# 或
-ais rm
-```
-
 ### 预设 Provider (Preset Providers)
 
-`ais add` 第一步可选择内置的 **Claude 协议(Anthropic 兼容)预设**,只需填写 API Key 并确认/修改 Base URL 即可快速创建配置合理的 Claude 账号:
+运行 `ais add` 可以选择内置的 **Claude 协议（Anthropic 兼容）预设**。先核对 Base URL，再输入 API Key 并选择模型组。
 
 | Provider | Base URL | 推荐模型(自动获取最新) |
 |---|---|---|
@@ -248,7 +227,7 @@ ais rm
 ```bash
 ais add
 # 选择提供商 → GLM 智谱(或 MiniMax / 通义千问 / Kimi / 自定义)
-# 填写 API Key → 自动获取该提供商最新旗舰模型 → 确认或修改 Base URL → 选择活动模型组
+# 确认或修改 Base URL → 填写 API Key → 选择活动模型组
 ```
 
 - **Provider 级环境变量**(所有预设统一):`CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1`
@@ -265,7 +244,7 @@ ais add
 
 新模型发布(如 GLM-5.3)**不需要等本工具发版**,两层机制自动跟进:
 
-1. **实时发现**:`ais add` 输入 API Key 后、`ais model refresh` 执行时,会用你的 Key 直接向提供商查询模型列表(`/v1/models`),自动解析出最新旗舰模型(GLM / MiniMax / Kimi;Qwen 无此接口,使用推荐值)
+1. **实时发现**。添加预设或运行 `ais model refresh` 时，AIS 可用密钥查询匹配提供商的同源模型列表，禁止跟随重定向。新增时修改预设地址或传入 `--model` 会跳过查询。查询失败或提供商没有此接口时使用推荐值。
 2. **远程 registry**:预设推荐值来自仓库根目录的 [`presets.registry.json`](./presets.registry.json)(本地缓存 24 小时;GitHub raw 优先,国内网络自动回退 jsDelivr npm 镜像)。维护者更新这一个 JSON 提交到 main 即可,所有用户一天内自动拿到
 
 **网络不可达时静默回退**到本地缓存 / 包内置推荐值,不弹错、不阻塞 —— 你随时可以手动改模型组(`ais model add` / Web UI)。
@@ -273,12 +252,12 @@ ais add
 已有账号升级到最新模型:
 
 ```bash
-ais model refresh           # 当前项目账号:实时查询最新模型,diff 预览,确认后应用并重新生成配置
+ais model refresh           # 当前项目的 Claude Code 账号，预览变更后确认应用
 ais model refresh <账号名>   # 指定账号
 ais model refresh --yes     # 跳过确认(脚本场景)
 ```
 
-高级:环境变量 `AIS_PRESETS_REGISTRY_URL` 可自定义 registry 地址(逗号分隔多个,便于内网镜像),设为 `off` 完全禁用联网。
+高级:环境变量 `AIS_PRESETS_REGISTRY_URL` 可自定义 registry 地址(逗号分隔多个,便于内网镜像),设为 `off` 可关闭远程 registry 更新。提供商的模型发现请求独立运行。
 
 ### 高级用法
 
@@ -292,22 +271,11 @@ ais paths
 
 #### 诊断配置问题
 
-如果 Claude Code 使用了错误的账户，运行诊断：
-
-```bash
-ais doctor
-```
-
-此命令会检查：
-- 当前目录和项目根目录
-- AIS 项目配置
-- Claude Code 配置
-- 全局 Claude 配置
-- 提供解决建议
+用 `ais status` 确认项目和账号，再运行 `ais doctor` 检查本地配置和 CLI 版本。诊断不会向模型服务发送测试请求，也无法确认余额、密钥有效性或服务端模型权限。
 
 #### 导出账户配置
 
-以 JSON 格式导出账户配置：
+导出的 JSON 可以直接导入 Web UI，其中包含明文密钥。请只在可信位置保存。
 
 ```bash
 ais export my-claude-account
@@ -324,146 +292,52 @@ ais export my-claude-account
 
 ### 项目配置
 
-每个项目将其活动账户引用存储在：
+AIS 从当前目录向上查找 `.ais-project-config`，遇到最近的 Git 根目录就停止。首次在 Git 子目录使用时，配置写到仓库根目录。两者都没有时使用当前目录。`ais status` 可确认实际位置。
 
-```
-./.ais-project-config
-```
+`.ais-project-config` 的 `activeAccounts` 为每个工具分别记录账号名。`activeAccount` 保留最近一次选择，旧版配置在下次切换时自动补齐。CCR 和 Other 与 Claude Code 共用一份项目配置。Codex 和 Droids 各自独立。
 
-此文件在运行 `ais use` 时自动创建，应添加到 `.gitignore` 中。
+切换时，AIS 也会记录各工具的账号 ID，避免删除后重建的同名账号自动接管项目。它以摘要记录已应用的自定义变量，重新应用时只清理已移除且未被手工修改的变量。旧版项目在下一次成功切换后开始记录这些信息。
+
+如果切换过程中写入失败，AIS 会尝试恢复本次已改动的文件和权限。外部程序刚修改的文件会保留，并提示检查路径。此机制只处理进程捕获到的错误，无法应对强制结束或断电。
 
 ### Claude Code 集成
 
-运行 `ais use` 时，工具会自动创建 `.claude/settings.local.json`，结构如下：
-
-```json
-{
-  "env": {
-    "ANTHROPIC_AUTH_TOKEN": "your-api-key",
-    "ANTHROPIC_BASE_URL": "your-api-url",
-    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"
-  },
-  "permissions": {
-    "allow": [],
-    "deny": [],
-    "ask": []
-  }
-}
+```bash
+ais add direct -t cc --auth-mode apiKey --use
+ais cc
 ```
 
-这确保 Claude Code CLI 自动使用项目的正确账户。
+| 认证方式 | Claude Code 变量 | 使用场景 |
+|---|---|---|
+| `--auth-mode apiKey` | `ANTHROPIC_API_KEY` | Anthropic 官方 API，或要求 `X-Api-Key` 的网关 |
+| `--auth-mode token` | `ANTHROPIC_AUTH_TOKEN` | 使用 `Authorization: Bearer` 的代理 |
+
+新建 Claude Code 账号时，留空或填写 `https://api.anthropic.com` 默认使用 `apiKey`，自定义网关默认使用 `token`。旧账号未设置认证方式时沿用 `token`。Claude Code 首次交互使用 API Key 时可能要求确认，详见 [Claude Code 认证说明](https://code.claude.com/docs/en/authentication#authentication-precedence)。
+
+切换时 AIS 更新 `.claude/settings.local.json`，清除冲突的凭据、旧地址和旧模型，保留权限、MCP 设置和无关的环境变量。认证和地址请填在账号对应字段中。`ais cc` 与 `ais claude` 都可以传原生参数，例如 `ais cc --version`。
+
+为避免用户级设置中的旧地址或旧凭据影响当前会话，AIS 在项目设置中显式填写地址并将未选中的认证变量设为空字符串。`ais cc` 使用独立的 `--settings` 临时文件传递本次连接配置，在进程退出时清理。请勿同时传入 `--settings`。升级后如提示配置不一致，请用 `ais use -t cc` 重新应用一次。
+
+`ais env` 与网页环境变量页使用 `$CLAUDE_CONFIG_DIR/settings.json`，默认是 `~/.claude/settings.json`。
 
 ### Codex 集成
 
-当你添加 **Codex** 类型账户并运行 `ais use` 时，工具会自动在 `~/.codex/config.toml` 中创建 profile，并在项目目录中创建 `.codex-profile` 文件。
-
-#### 添加 Codex 账户
-
-添加 Codex 账户时，你会看到有用的配置提示：
+用 `ais codex` 启动会话、`exec` 或 `resume`。管理命令如 `codex login`、`codex doctor`、`codex features list` 直接使用原生 CLI。
 
 ```bash
-ais add my-codex-account
-
-? Select account type: Codex
-
-📝 Codex Configuration Tips:
-   • API URL should include the full path (e.g., https://api.example.com/v1)
-   • AIS will automatically add /v1 if missing
-   • Codex uses OpenAI-compatible API format
-
-? Enter API Key: sk-xxx...
-? Enter API URL (e.g., https://api.example.com or https://api.example.com/v1): https://zone.veloera.org
+ais add dev -t codex --base-url https://gateway.example.com --model my-model --use
+ais codex
 ```
 
-**重要说明：**
-- AIS 会自动为 API URL 添加 `/v1` 路径（如果缺少）
-- 配置使用 `wire_api = "chat"`（OpenAI 兼容格式）
-- 这可以防止常见的 Cloudflare 400 错误
+- 官方 API 可留空地址。自定义服务必须支持 **Responses API**。裸域名会补 `/v1`，已有路径会保留。填服务的 Base URL，省略末尾的 `/responses`。
+- [Codex CLI 0.134.0 起](https://developers.openai.com/codex/config-advanced/#profiles)，每个 profile 使用独立的 `$CODEX_HOME/<name>.config.toml`。`CODEX_HOME` 默认为 `~/.codex`。AIS 按项目路径生成名称，并在项目的 `.codex-profile` 中记录它。
+- `ais codex` 自动选择 profile，无需再传 `-p` 或 `--profile`。密钥通过子进程环境变量提供，默认变量名为 `AIS_USER_API_KEY`，无需手动导出。直接运行 `codex` 沿用自身配置。常规切换和启动不会改写全局 `config.toml` 或 `auth.json`。
 
-#### 在项目中使用 Codex
+#### 从旧版升级
 
-使用 Codex 账户运行 `ais use` 后：
-
-```bash
-cd ~/my-project
-ais use my-codex-account
-
-# 输出：
-# ✓ Switched to account 'my-codex-account' for current project.
-# ✓ Codex profile created: ais_my-project
-#   Use: codex --profile ais_my-project [prompt]
-```
-
-工具会创建：
-1. **全局 Profile**：`~/.codex/config.toml` 包含你的账户配置
-2. **项目引用**：`.codex-profile` 包含 profile 名称
-
-#### 运行 Codex
-
-使用生成的 profile 运行 Codex：
-
-```bash
-# 在项目目录中
-codex --profile ais_my-project "your prompt here"
-
-# 或使用 .codex-profile 中的 profile 名称
-codex --profile $(cat .codex-profile) "your prompt"
-```
-
-#### Codex 配置结构
-
-在 `~/.codex/config.toml` 中生成的配置：
-
-```toml
-# AIS Profile for project: /path/to/your/project
-[profiles.ais_my-project]
-model_provider = "ais_my-codex-account"
-
-[model_providers.ais_my-codex-account]
-name = "ais_my-codex-account"
-base_url = "https://zone.veloera.org/v1"
-wire_api = "chat"
-http_headers = { "Authorization" = "Bearer sk-xxx..." }
-```
-
-#### 在不同项目间切换
-
-每个项目可以使用不同的 Codex 账户：
-
-```bash
-# 项目 A
-cd ~/project-a
-ais use codex-account-1
-codex --profile ais_project-a "implement feature X"
-
-# 项目 B
-cd ~/project-b
-ais use codex-account-2
-codex --profile ais_project-b "fix bug Y"
-```
-
-#### Codex 故障排除
-
-**错误："duplicate key" in TOML**
-- 这是因为 profile 没有正确清理
-- 解决方案：再次运行 `ais use <account>` 重新生成配置
-
-**错误："400 Bad Request" from Cloudflare**
-- 这通常意味着 API URL 不正确
-- 解决方案：确保 API URL 包含 `/v1` 或让 AIS 自动添加
-- 运行 `ais use <account>` 使用正确的配置重新生成
-
-**检查 Codex 配置**
-```bash
-# 查看你的 Codex profile
-cat .codex-profile
-
-# 检查配置
-grep -A 10 "$(cat .codex-profile)" ~/.codex/config.toml
-
-# 或使用 doctor 命令
-ais doctor
-```
+1. 检查 `codex --version`，再执行 `ais use -t codex` 重新选择账号。旧 `chat` 和 `env` 账号生成的配置统一使用 `wire_api = "responses"`。仅支持 Chat Completions 的服务需要更换兼容端点。
+2. 执行 `ais doctor` 查看本地诊断。若发现旧版 AIS 写入的 `wire_api = "chat"`，可运行 `ais doctor --fix`。它先备份 `$CODEX_HOME/config.toml`，再将能识别的旧 AIS provider 的协议改为 `responses`，保留手工配置的 provider 和登录信息。
+3. 再执行 `ais doctor` 和 `ais codex`。仍有重复键或其他旧配置问题时，先备份再手动核对。**原文件和备份可能含明文密钥**，请自行审查并妥善清理，修复命令不负责删除凭据。
 
 ### CCR (Claude Code Router) 集成
 
@@ -726,30 +600,9 @@ ais doctor
 
 #### 自定义环境变量
 
-在创建账户时可以添加自定义环境变量。在提示时，使用 `KEY=VALUE` 格式输入：
+运行 `ais add -t cc --advanced`，按提示分别填写变量名和值。输入变量名时直接回车即可结束。也可以使用 `ais ui` 编辑，再应用该账号。
 
-**输入格式：**
-```
-? Environment variable (KEY=VALUE format): CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
-✓ Added: CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
-
-📋 Current environment variables:
-   • CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
-
-? Add another environment variable? (y/N)
-```
-
-**常见示例：**
-- `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` - 禁用非必要网络流量
-- `HTTP_PROXY=http://proxy.example.com:8080` - 设置 HTTP 代理
-- `HTTPS_PROXY=https://proxy.example.com:8080` - 设置 HTTPS 代理
-- 其他你需要的环境变量
-
-**功能特性：**
-- 单行输入格式（`KEY=VALUE`）
-- 实时显示已添加的变量
-- 直接按回车即可完成
-- 变量会自动包含在 `.claude/settings.local.json` 文件中
+例如，变量 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` 的值设为 `1` 可关闭非必要网络流量。Claude Code 的自定义变量写入 `.claude/settings.local.json`。
 
 ## 使用示例
 
@@ -763,7 +616,7 @@ ais add personal-claude
 ais add work-claude
 
 # 添加 Codex 账户
-ais add codex-dev
+ais add codex-dev -t codex
 
 # 添加 Droids 账户
 ais add droids-dev
@@ -820,14 +673,8 @@ ais use correct-account
 
 ## 安全注意事项
 
-- API 密钥仅存储在本地机器上
-- 全局配置文件包含敏感凭证
-- `ais use` 命令会自动将配置文件添加到 `.gitignore` (如果项目是 Git 仓库)
-- 始终验证 `.gitignore` 包含以下文件：
-  - `.ais-project-config`
-  - `.claude/settings.local.json`
-- 切勿将账户凭证提交到版本控制
-- 显示 API 密钥时会进行掩码处理（仅显示前 4 位和后 4 位字符）
+- `~/.ai-account-switch/config.json`、Claude Code 和 Droids 的项目配置及导出 JSON 可能含明文密钥。仅在可信项目中使用，不要共享这些文件或将其提交到版本库。
+- 在 Git 项目根目录，AIS 会补充 `.gitignore`。请确认 `.ais-project-config`、`.claude/settings.local.json`、`.codex-profile` 和 `.droids/config.json` 未被 Git 跟踪。已有的跟踪记录不会因新增忽略规则而消失。
 
 ## 平台兼容性
 
@@ -839,10 +686,10 @@ ais use correct-account
 
 ## 系统要求
 
-- **Node.js**: >= 16.0.0
+- **Node.js**: >= 18.0.0
 - **npm**: >= 7.0.0
 
-**注意**: 此工具需要 Node.js 16 或更高版本（因为 commander@11.x 依赖要求）。你可以使用以下命令检查当前版本:
+可用以下命令检查当前版本。
 ```bash
 node --version
 npm --version
@@ -858,7 +705,9 @@ ai-agent-user-swith/
 │   └── ais.js              # 可执行入口点
 ├── src/
 │   ├── index.js            # 主 CLI 程序
-│   ├── commands.js         # 命令实现
+│   ├── commands/           # 命令实现
+│   ├── generators/         # 各工具配置生成
+│   ├── ui/                 # 账号管理页面资源
 │   └── config.js           # 配置管理器
 ├── .github/
 │   └── workflows/
@@ -866,10 +715,8 @@ ai-agent-user-swith/
 ├── package.json
 ├── .gitignore
 ├── .npmignore
-├── README.md               # 英文文档
-├── README_ZH.md            # 中文文档
-├── NPM_PUBLISH.md          # npm 发布指南
-└── RELEASE.md              # 发布指南
+├── README.md               # 中文文档
+└── README_EN.md            # 英文文档
 ```
 
 ## 故障排除
@@ -900,37 +747,11 @@ ais add
 
 ### Claude Code 使用了错误的账户
 
-如果 Claude Code 使用了非预期的账户：
-
-1. 运行诊断：
-   ```bash
-   ais doctor
-   ```
-
-2. 检查全局 Claude 配置是否覆盖了项目配置：
-   - 如果 `~/.claude/settings.json` 包含 `env.ANTHROPIC_AUTH_TOKEN`，可能会冲突
-   - **解决方案**：从全局配置中删除 `env` 部分，或仅保留 `permissions`
-
-3. 确保从项目目录或子目录启动 Claude Code
-
-4. 重新生成项目配置：
-   ```bash
-   ais use <你的账户名>
-   ```
+运行 `ais current cc` 和 `ais doctor`，确认绑定和认证方式。检查终端与 `~/.claude/settings.json` 里是否还设置了其他凭据或地址，尤其是优先级更高的 `ANTHROPIC_AUTH_TOKEN`。只调整有冲突的项，然后执行 `ais use -t cc`，用 `ais cc` 启动新会话并通过 `/status` 核对。
 
 ### 在子目录中未找到项目配置
 
-工具应该在任何子目录中工作。如果不行：
-
-```bash
-# 确保你在已配置的项目中
-cd /path/to/your/project
-ais use <account>
-
-# 然后从子目录尝试
-cd src/
-ais current  # 应该显示你的账户
-```
+用 `ais status` 或 `ais paths` 检查当前项目路径。嵌套的 Git 仓库和更近的 `.ais-project-config` 会阻止继续向上查找。在目标目录重新执行 `ais use` 即可绑定。
 
 ### MCP (Model Context Protocol) 集成
 
